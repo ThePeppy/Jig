@@ -14,8 +14,10 @@ import (
 	"jig/internal/ui/theme"
 )
 
-// shell owns the main window. Closing it leaves the process up; the menu
-// bar and the Dock bring it back. Quit is the only path that exits.
+// shell owns the main window. Closing it leaves the process up. The menu
+// bar brings it back. The Dock does too when the user keeps the icon after
+// close; otherwise the icon leaves with the window. Quit is the only path
+// that exits.
 type shell struct {
 	d        *desk.Desk
 	w        *mygo.Window
@@ -71,6 +73,8 @@ func (s *shell) show() {
 	if s.quitting {
 		return
 	}
+	// An open window always has a Dock icon, even when close will remove it.
+	mygo.App.Dock.Show()
 	if s.w != nil && !s.w.IsDestroyed() {
 		if s.w.IsMinimized() {
 			s.w.Restore()
@@ -107,7 +111,17 @@ func (s *shell) show() {
 		if s.w == w {
 			s.w = nil
 		}
+		s.hideDockIfAsked()
 	})
+}
+
+// hideDockIfAsked removes the Dock icon after the main window closes,
+// unless the user chose to keep it. Quitting leaves the icon alone.
+func (s *shell) hideDockIfAsked() {
+	if s.quitting || s.d.DockVisible(false) {
+		return
+	}
+	mygo.App.Dock.Hide()
 }
 
 func (s *shell) post(fn func()) {

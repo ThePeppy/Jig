@@ -109,3 +109,49 @@ func TestCloseTraceLeavesPackingUntilTheWorkerExits(t *testing.T) {
 		t.Fatalf("duration still the request blip: %s", got.Duration)
 	}
 }
+
+func TestDockChoiceDefaultsOffAndPersists(t *testing.T) {
+	root := t.TempDir()
+	d, err := Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.ShowInDockWhenClosed || !d.DockVisible(true) || d.DockVisible(false) {
+		t.Fatalf("default show %v open %v closed %v", d.ShowInDockWhenClosed, d.DockVisible(true), d.DockVisible(false))
+	}
+	d.SetShowInDockWhenClosed(false)
+	d.SetShowInDockWhenClosed(true)
+	if !d.DockVisible(false) {
+		t.Fatal("closed window should keep the icon")
+	}
+	again, err := Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !again.ShowInDockWhenClosed || !again.DockVisible(false) {
+		t.Fatal("reopen lost the keep choice")
+	}
+	again.SetShowInDockWhenClosed(false)
+	third, err := Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if third.ShowInDockWhenClosed || third.DockVisible(false) {
+		t.Fatal("reopen lost the hide choice")
+	}
+}
+
+func TestMissingDockChoiceStaysHidden(t *testing.T) {
+	root := t.TempDir()
+	raw := []byte("{\n  \"entries\": [],\n  \"idaDir\": \"/Applications/IDA.app\"\n}\n")
+	if err := os.WriteFile(filepath.Join(root, "state.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d, err := Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.ShowInDockWhenClosed || d.DockVisible(false) || d.IdaDir != "/Applications/IDA.app" {
+		t.Fatalf("show %v ida %q", d.ShowInDockWhenClosed, d.IdaDir)
+	}
+}

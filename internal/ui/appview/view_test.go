@@ -234,6 +234,77 @@ func TestSettingsCopyAndReveal(t *testing.T) {
 	}
 }
 
+func TestSettingsDockChoicePersists(t *testing.T) {
+	d := openDesk(t)
+	if d.ShowInDockWhenClosed || d.DockVisible(false) || !d.DockVisible(true) {
+		t.Fatal("default dock visibility")
+	}
+	d.Tab = desk.TabSettings
+	tt := ui.NewTester(New(d), 1280, 800)
+	if !tt.HasText("程序坞") || !tt.HasText("不显示") || !tt.HasText("仍显示") {
+		t.Fatalf("texts %q", tt.Texts())
+	}
+	if err := tt.Click("仍显示"); err != nil {
+		t.Fatal(err)
+	}
+	if !d.ShowInDockWhenClosed || !d.DockVisible(false) {
+		t.Fatalf("keep %v closed %v", d.ShowInDockWhenClosed, d.DockVisible(false))
+	}
+	for range 3 {
+		tt.Frame()
+	}
+	if !d.ShowInDockWhenClosed {
+		t.Fatal("choice cleared")
+	}
+	again, err := desk.Open(d.Dir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !again.ShowInDockWhenClosed {
+		t.Fatal("choice was not saved")
+	}
+	d.Tab = desk.TabLibrary
+	tt.Frame()
+	if tt.HasText("程序坞") {
+		t.Fatal("settings card stayed on the library")
+	}
+	d.Tab = desk.TabSettings
+	tt.Frame()
+	tt.Frame()
+	if !d.ShowInDockWhenClosed || !tt.HasText("程序坞") {
+		t.Fatal("choice did not survive leaving the page")
+	}
+	if err := tt.Click("不显示"); err != nil {
+		t.Fatal(err)
+	}
+	if d.ShowInDockWhenClosed || d.DockVisible(false) {
+		t.Fatal("hide choice did not stick")
+	}
+	again, err = desk.Open(d.Dir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.ShowInDockWhenClosed {
+		t.Fatal("hide choice was not saved")
+	}
+	if !tt.Focused("不显示") {
+		t.Fatal("click did not focus 不显示")
+	}
+	tt.Key(0, ui.KeyTab)
+	if !tt.Focused("仍显示") {
+		t.Fatal("tab did not reach 仍显示")
+	}
+	tt.Key(0, ui.KeySpace)
+	if !d.ShowInDockWhenClosed {
+		t.Fatal("space did not choose 仍显示")
+	}
+	tt.Frame()
+	tt.Frame()
+	if !d.ShowInDockWhenClosed {
+		t.Fatal("keyboard choice cleared")
+	}
+}
+
 func TestCatalogFileShowsItsWorker(t *testing.T) {
 	d := openDesk(t)
 	openPath := writeFile(t, "firmware.bin")

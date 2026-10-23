@@ -1,6 +1,7 @@
 // Package settings draws the settings page: the IDA install, the local
-// listeners and where Jig keeps its data. Ports are fixed, so they are
-// shown, not edited. There is no theme switch.
+// listeners, whether the Dock icon stays after the main window closes,
+// and where Jig keeps its data. Ports are fixed, so they are shown, not
+// edited. There is no theme switch.
 package settings
 
 import (
@@ -14,12 +15,13 @@ import (
 	"jig/internal/ui/theme"
 )
 
-// View renders the three setting cards.
+// View renders the setting cards.
 func View(c *ui.Context, d *desk.Desk) {
 	ui.Scroll(c).Grow(1).MinWidth(0).Padding(24, 32).Gap(16).Children(func() {
 		ui.Column(c).Padding(0, 0, 4, 0).Children(func() { chrome.Heading(c, "设置") })
 		ida(c, d)
 		service(c, d)
+		dock(c, d)
 		data(c, d)
 	})
 }
@@ -73,6 +75,52 @@ func service(c *ui.Context, d *desk.Desk) {
 	)
 }
 
+func dock(c *ui.Context, d *desk.Desk) {
+	chrome.Card(c, "", func() {
+		ui.Row(c).AlignItems(ui.Center).Padding(0, 0, 14, 0).Children(func() {
+			ui.Text(c, "程序坞").FontSize(12).FontWeight(500).TextColor(theme.Muted)
+		})
+		ui.Row(c).AlignItems(ui.Center).Padding(0, 0, 12, 0).MinWidth(0).Children(func() {
+			ui.Text(c, "关闭主窗口后").FontSize(13).TextColor(theme.Muted).Width(96)
+			dockChoice(c, d)
+		})
+		chrome.Facts(c, 96, 12,
+			chrome.Fact{Label: "说明", Value: "窗口开着时总会显示。菜单栏始终可以打开窗口", Soft: true},
+		)
+	})
+}
+
+func dockChoice(c *ui.Context, d *desk.Desk) {
+	ui.Row(c).Padding(3).Radius(17).Background(theme.SegmentVeil).Gap(4).Children(func() {
+		for _, opt := range []struct {
+			keep  bool
+			key   string
+			label string
+		}{
+			{keep: false, key: "dock-hide", label: "不显示"},
+			{keep: true, key: "dock-keep", label: "仍显示"},
+		} {
+			on := d.ShowInDockWhenClosed == opt.keep
+			seg := ui.Row(c).Key(opt.key).Height(28).Padding(0, 14).Radius(14).Center().
+				Cursor(ui.CursorPointer).Focusable().Label(opt.label)
+			if seg.Clicked() {
+				d.SetShowInDockWhenClosed(opt.keep)
+				on = true
+			}
+			col := theme.TextSoft
+			if on {
+				seg.Background(theme.SegmentOn)
+				col = theme.Text
+			} else if seg.Hovered() {
+				seg.Background(theme.RowHover)
+			}
+			seg.Children(func() {
+				ui.Text(c, opt.label).FontSize(12).FontWeight(500).TextColor(col)
+			})
+		}
+	})
+}
+
 func data(c *ui.Context, d *desk.Desk) {
 	group(c, "数据", func() {
 		if chrome.Button(c, "在访达中显示", chrome.SizeMedium).Clicked() && d.Dir() != "" {
@@ -80,6 +128,6 @@ func data(c *ui.Context, d *desk.Desk) {
 		}
 	},
 		chrome.Fact{Label: "位置", Value: product.ShortPath(d.Dir()), Mono: true},
-		chrome.Fact{Label: "保存内容", Value: "只保存库条目和 IDA 目录。会话与记录不落盘", Soft: true},
+		chrome.Fact{Label: "保存内容", Value: "只保存库条目、IDA 目录和程序坞选项。会话与记录不落盘", Soft: true},
 	)
 }

@@ -20,7 +20,7 @@
 | `internal/product` | 名称 `Jig`，数据目录 `~/.jig`，路径缩写成 `~`。棱柱标在 `DrawMark`。 |
 | `internal/intake` | 路径能不能入库。无 UI，无磁盘。 |
 | `internal/catalog` | 内存库。`Path` 是 idalib 要打开的路径，`Source` 是用户选的文件，`Name` 永远是用户看到的文件名。 |
-| `internal/desk` | 窗口状态。只把库条目和 `idaDir` 写入 `~/.jig/state.json`。会话和记录不落盘。 |
+| `internal/desk` | 窗口状态。只把库条目、`idaDir` 和关闭主窗口后是否留在程序坞写入 `~/.jig/state.json`。会话和记录不落盘。 |
 | `internal/idalib` | 探测安装目录和 `libidalib` 是否存在。不加载。 |
 | `internal/session` | worker 生命周期 + TCP hub `127.0.0.1:9399`。 |
 | `internal/mcp` | MCP HTTP `127.0.0.1:9401`，`/mcp` 与 `/health`。POST JSON-RPC；GET SSE 推 `notifications/tools/list_changed`；DELETE 结束客户端会话。`tools.go` 是核心清单唯一来源。 |
@@ -33,7 +33,7 @@
 | `internal/menubar` | 菜单栏图标 + 点击弹出的面板（`mygo.NewFlyout`，无箭头）。列出会话、打开库里的文件、关闭单个/全部会话、打开窗口、退出。面板内容是 `Panel`，可单独用 `ui.NewTester` 测。 |
 | `native/idalib-worker` | C++17 worker。工具实现在 `tools.cpp`。 |
 
-关闭主窗口不退出。菜单栏和 Dock 能把窗口再打开。退出才结束进程，并先让还开着的 worker 收拢数据库。
+关闭主窗口不退出。菜单栏能把窗口再打开。程序坞默认不留；设置里可以改成关闭后仍显示，点图标也能打开。窗口开着时程序坞总会显示。退出才结束进程，并先让还开着的 worker 收拢数据库。
 
 ## 接纳
 
@@ -82,7 +82,7 @@ MyGo `v0.5.2`。内容区 1280×800，最小 1080×680。`TitleBarHidden`，高 
 
 左侧导航宽 `theme.NavW`（200），是窗口外框：低透明度罩层，系统磨砂从这里透出。内容区是同一材质、透明度更低的半透明板（`DeskGlass`）。卡片是白 4% 罩层、8% 描边、圆角 16。不要把外框铺成和内容差不多的实底。没有材质才用实色回退。状态是圆点和胶囊，字保持浅色。
 
-三个目的地：数据库、记录、设置。数据库页是列表列（`theme.ListW` 340，搜索、行、拖入提示）+ 详情；记录页是表格 + 右侧详情列（`theme.DetailW` 380，入参/结果）；设置页是三张卡（IDA 安装、本地服务、数据），没有分节导航。打开的 worker 就在对应文件的详情里，不另开一页。打开失败留在该条目上（`Desk.Failure`），详情给「重试」和原因卡，不走全局提示。「数据库」是库，不是扩展名过滤。
+三个目的地：数据库、记录、设置。数据库页是列表列（`theme.ListW` 340，搜索、行、拖入提示）+ 详情；记录页是表格 + 右侧详情列（`theme.DetailW` 380，入参/结果）；设置页是四张卡（IDA 安装、本地服务、程序坞、数据），没有分节导航。打开的 worker 就在对应文件的详情里，不另开一页。打开失败留在该条目上（`Desk.Failure`），详情给「重试」和原因卡，不走全局提示。「数据库」是库，不是扩展名过滤。
 
 颜色只来自 `theme`：底 `#10151C`，强调蓝 `Accent`，运行绿 `Live`，故障氧化红 `Fault`，空闲灰 `Idle`，唯一的亮键是白色 `PrimaryButton`。字体 Inter / JetBrains Mono。深色固定。不用橙色，不用米色。不加工具还没接上的主题开关。
 

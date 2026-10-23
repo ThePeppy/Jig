@@ -51,12 +51,17 @@ type Desk struct {
 	Listening     bool
 	Notice        string
 	IdaDir        string
-	Catalog       *catalog.Catalog
-	Sessions      *session.Manager
-	Traces        *trace.Store
-	Now           func() time.Time
-	RequestAdd    func()
-	RequestIdaDir func()
+	// ShowInDockWhenClosed keeps the Dock icon after the main window
+	// closes. False, the default, removes it; the menu bar still opens
+	// the window. An open window shows the icon either way. This stores
+	// the choice. The shell applies it.
+	ShowInDockWhenClosed bool
+	Catalog              *catalog.Catalog
+	Sessions             *session.Manager
+	Traces               *trace.Store
+	Now                  func() time.Time
+	RequestAdd           func()
+	RequestIdaDir        func()
 	// RequestPack asks for a pack.json to attach to the session.
 	RequestPack func(sessionID string)
 	NotifyUI    func()
@@ -75,8 +80,9 @@ type Desk struct {
 }
 
 type stored struct {
-	Entries []catalog.Entry `json:"entries"`
-	IdaDir  string          `json:"idaDir"`
+	Entries              []catalog.Entry `json:"entries"`
+	IdaDir               string          `json:"idaDir"`
+	ShowInDockWhenClosed bool            `json:"showInDockWhenClosed"`
 }
 
 // Open loads dir/state.json, creating dir when needed.
@@ -103,6 +109,7 @@ func Open(dir string) (*Desk, error) {
 		return nil, err
 	}
 	d.IdaDir = raw.IdaDir
+	d.ShowInDockWhenClosed = raw.ShowInDockWhenClosed
 	d.Catalog.Restore(raw.Entries)
 
 	// Persist repaired IDs if state.json contained duplicate or empty IDs.
@@ -540,6 +547,23 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
+// SetShowInDockWhenClosed stores whether the Dock icon stays after the
+// main window closes. It does not change the Dock itself.
+func (d *Desk) SetShowInDockWhenClosed(on bool) {
+	if d.ShowInDockWhenClosed == on {
+		return
+	}
+	d.ShowInDockWhenClosed = on
+	_ = d.Save()
+}
+
+// DockVisible reports whether the Dock icon should be present.
+// An open main window always keeps it. After close, only if the user
+// chose to keep it.
+func (d *Desk) DockVisible(windowOpen bool) bool {
+	return windowOpen || d.ShowInDockWhenClosed
+}
+
 // SetIdaDir stores the directory the user picked.
 func (d *Desk) SetIdaDir(path string) {
 	d.IdaDir = path
@@ -566,8 +590,9 @@ func (d *Desk) RefreshRuntime() {
 // Save writes state.json.
 func (d *Desk) Save() error {
 	s := stored{
-		Entries: d.Catalog.Entries(),
-		IdaDir:  d.IdaDir,
+		Entries:              d.Catalog.Entries(),
+		IdaDir:               d.IdaDir,
+		ShowInDockWhenClosed: d.ShowInDockWhenClosed,
 	}
 	b, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
