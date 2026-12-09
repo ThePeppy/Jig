@@ -13,8 +13,10 @@
 #include <diskio.hpp>
 #include <nalt.hpp>
 #include <name.hpp>
+#include <search.hpp>
 #include <segment.hpp>
 #include <strlist.hpp>
+#include <typeinf.hpp>
 #include <ua.hpp>
 #include <xref.hpp>
 #include <iostream>
@@ -23,11 +25,14 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <map>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_set>
 
 namespace jig {
 namespace {
@@ -36,6 +41,71 @@ bool g_open = false;
 bool g_dirty = false;
 bool g_pump = false;
 bool g_hexrays = false;
+
+struct CachedString {
+  ea_t ea = BADADDR;
+  std::string text;
+  std::string folded;
+};
+
+std::vector<CachedString> g_strings_cache;
+bool g_strings_ready = false;
+
+struct CachedExecSeg {
+  ea_t start = BADADDR;
+  ea_t end = BADADDR;
+  std::vector<uint8_t> bytes;
+};
+
+std::vector<CachedExecSeg> g_exec_segs;
+bool g_exec_segs_ready = false;
+
+void reset_caches() {
+  g_strings_cache.clear();
+  g_strings_ready = false;
+  g_exec_segs.clear();
+  g_exec_segs_ready = false;
+}
+
+void ensure_exec_segs_cache() {
+  if (g_exec_segs_ready) return;
+  g_exec_segs.clear();
+  constexpr size_t kMaxSegBytes = 256ULL * 1024 * 1024;
+  int qty = get_segm_qty();
+  for (int i = 0; i < qty; ++i) {
+    segment_t *seg = getnseg(i);
+    if (seg == nullptr || seg->end_ea <= seg->start_ea) continue;
+    if ((seg->perm & SEGPERM_EXEC) == 0) continue;
+    uint64_t len = static_cast<uint64_t>(seg->end_ea - seg->start_ea);
+    if (len == 0 || len > kMaxSegBytes) continue;
+    CachedExecSeg entry;
+    entry.start = seg->start_ea;
+    entry.end = seg->end_ea;
+    entry.bytes.resize(static_cast<size_t>(len), 0);
+    get_bytes(entry.bytes.data(), entry.bytes.size(), seg->start_ea, GMB_READALL);
+    g_exec_segs.push_back(std::move(entry));
+  }
+  g_exec_segs_ready = true;
+}
+
+void ensure_strings_cache() {
+  if (g_strings_ready) return;
+  g_strings_cache.clear();
+  build_strlist();
+  size_t qty = get_strlist_qty();
+  g_strings_cache.reserve(qty);
+  for (size_t i = 0; i < qty; ++i) {
+    string_info_t item;
+    if (!get_strlist_item(&item, i)) continue;
+    qstring text;
+    get_strlit_contents(&text, item.ea, static_cast<size_t>(item.length), item.type, 0);
+    std::string s = text.c_str();
+    std::string folded = s;
+    for (char &c : folded) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    g_strings_cache.push_back({item.ea, std::move(s), std::move(folded)});
+  }
+  g_strings_ready = true;
+}
 
 int clamp_int(const Json *value, int fallback, int lo, int hi) {
   int parsed = fallback;
@@ -301,10 +371,10 @@ Json lvar_row(const lvar_t &lv) {
   return row;
 }
 
-Json decompile_function(const Json &args) {
-  ea_t start = parse_function_start(args);
+Json decompile_one(ea_t start, bool include_lvars, int start_line, int end_line, int max_lines, const std::string &grep_filter) {
   Json out = Json::obj();
   out["addr"] = Json::str(hex_ea(start));
+  out["name"] = Json::str(func_name(start));
   if (!ensure_hexrays()) {
     out["code"] = Json::nul();
     out["error"] = Json::str("Hex-Rays plugin is not available for this processor");
@@ -325,45 +395,198 @@ Json decompile_function(const Json &args) {
     return out;
   }
   const strvec_t &lines = cfunc->get_pseudocode();
-  std::string code;
-  for (size_t i = 0; i < lines.size(); ++i) {
+  int total = static_cast<int>(lines.size());
+  out["totalLines"] = Json::integer(total);
+
+  std::vector<std::string> plain_lines;
+  plain_lines.reserve(static_cast<size_t>(total));
+  for (int i = 0; i < total; ++i) {
     qstring plain;
-    tag_remove(&plain, lines[i].line);
-    if (i) code.push_back('\n');
-    code += plain.c_str();
+    tag_remove(&plain, lines[static_cast<size_t>(i)].line);
+    plain_lines.emplace_back(plain.c_str());
   }
+
+  std::string code;
+  bool truncated = false;
+  int actual_start = 1;
+  int actual_end = total;
+
+  if (!grep_filter.empty()) {
+    std::string needle = lower_copy(grep_filter);
+    std::vector<bool> keep(static_cast<size_t>(total), false);
+    for (int i = 0; i < total; ++i) {
+      if (lower_copy(plain_lines[static_cast<size_t>(i)]).find(needle) != std::string::npos) {
+        int lo = std::max(0, i - 2);
+        int hi = std::min(total - 1, i + 2);
+        for (int k = lo; k <= hi; ++k) keep[static_cast<size_t>(k)] = true;
+      }
+    }
+    int emitted = 0;
+    int prev = -2;
+    for (int i = 0; i < total; ++i) {
+      if (!keep[static_cast<size_t>(i)]) continue;
+      if (max_lines > 0 && emitted >= max_lines) {
+        truncated = true;
+        break;
+      }
+      if (prev >= 0 && i > prev + 1) code += "...\n";
+      code += std::to_string(i + 1) + ": " + plain_lines[static_cast<size_t>(i)] + "\n";
+      prev = i;
+      ++emitted;
+    }
+    if (!code.empty() && code.back() == '\n') code.pop_back();
+    out["grep"] = Json::str(grep_filter);
+    out["matchedLines"] = Json::integer(emitted);
+  } else {
+    int s = std::max(1, start_line);
+    int e = (end_line > 0) ? std::min(total, end_line) : total;
+    if (max_lines > 0 && e - s + 1 > max_lines) {
+      e = s + max_lines - 1;
+      truncated = true;
+    }
+    if (e < total) truncated = true;
+    actual_start = (total == 0) ? 0 : std::min(s, total);
+    actual_end = (total == 0) ? 0 : std::min(e, total);
+    for (int i = actual_start - 1; i >= 0 && i < actual_end; ++i) {
+      if (i > actual_start - 1) code.push_back('\n');
+      code += plain_lines[static_cast<size_t>(i)];
+    }
+  }
+
+  out["startLine"] = Json::integer(actual_start);
+  out["endLine"] = Json::integer(actual_end);
+  out["truncated"] = Json::boolean(truncated);
   out["code"] = Json::str(code);
-  Json lvars = Json::arr();
-  lvars_t *vars = cfunc->get_lvars();
-  if (vars != nullptr) {
-    for (size_t i = 0; i < vars->size(); ++i) lvars.push(lvar_row((*vars)[i]));
+  if (include_lvars) {
+    Json lvars = Json::arr();
+    lvars_t *vars = cfunc->get_lvars();
+    if (vars != nullptr) {
+      for (size_t i = 0; i < vars->size(); ++i) lvars.push(lvar_row((*vars)[i]));
+    }
+    out["lvars"] = std::move(lvars);
   }
-  out["lvars"] = std::move(lvars);
+  return out;
+}
+
+Json decompile_function(const Json &args) {
+  ea_t start = parse_function_start(args);
+  bool include_lvars = args.bool_or("includeLvars", false);
+  int start_line = clamp_arg(args, "startLine", "start_line", 1, 1, 1000000);
+  int end_line = clamp_arg(args, "endLine", "end_line", 0, 0, 1000000);
+  int max_lines = clamp_arg(args, "maxLines", "max_lines", 0, 0, 10000);
+  std::string grep_filter = args.str_or("grep");
+  return decompile_one(start, include_lvars, start_line, end_line, max_lines, grep_filter);
+}
+
+Json decompile_batch(const Json &args) {
+  const Json *addrs = args.find("addresses");
+  if (addrs == nullptr || addrs->type != Json::ARR || addrs->a.empty()) {
+    throw std::runtime_error("addresses must be a non-empty array");
+  }
+  bool include_lvars = args.bool_or("includeLvars", false);
+  int max_lines = clamp_arg(args, "maxLinesPerFunc", "maxLines", 250, 10, 5000);
+  bool create = args.bool_or("create", false);
+  Json results = Json::arr();
+  size_t limit = std::min<size_t>(addrs->a.size(), 8);
+  for (size_t i = 0; i < limit; ++i) {
+    Json single_args = Json::obj();
+    single_args["address"] = addrs->a[i];
+    single_args["create"] = Json::boolean(create);
+    try {
+      ea_t start = parse_function_start(single_args);
+      results.push(decompile_one(start, include_lvars, 1, 0, max_lines, ""));
+    } catch (const std::exception &exc) {
+      Json err = Json::obj();
+      err["query"] = addrs->a[i];
+      err["error"] = Json::str(exc.what());
+      results.push(std::move(err));
+    }
+  }
+  Json out = Json::obj();
+  out["results"] = std::move(results);
+  out["truncated"] = Json::boolean(addrs->a.size() > limit);
   return out;
 }
 
 Json disassemble(const Json &args) {
-  ea_t start = parse_function_start(args);
-  int max_lines = clamp_arg(args, "maxLines", nullptr, 200, 1, 5000);
-  func_t *func = get_func(start);
-  if (func == nullptr) throw std::runtime_error("no function at " + hex_ea(start));
-  Json lines = Json::arr();
-  ea_t ea = func->start_ea;
-  while (ea < func->end_ea && static_cast<int>(lines.a.size()) < max_lines) {
-    qstring text;
-    generate_disasm_line(&text, ea, GENDSM_REMOVE_TAGS);
-    Json row = Json::obj();
-    row["addr"] = Json::str(hex_ea(ea));
-    row["text"] = Json::str(text.c_str());
-    lines.push(std::move(row));
-    ea_t next = next_head(ea, func->end_ea);
-    if (next <= ea) break;
-    ea = next;
+  ea_t raw_ea = parse_address(addr_arg(args));
+  func_t *func = get_func(raw_ea);
+  std::string mode = lower_copy(args.str_or("mode"));
+  bool has_window_args = args.find("before") != nullptr || args.find("after") != nullptr;
+  bool use_window = (mode == "window") || has_window_args || (mode.empty() && (func == nullptr || raw_ea != func->start_ea));
+  bool compact = args.bool_or("compact", true);
+
+  std::vector<std::pair<ea_t, std::string>> rows;
+  bool truncated = false;
+  ea_t report_addr = raw_ea;
+
+  if (use_window) {
+    int before = clamp_arg(args, "before", nullptr, 8, 0, 500);
+    int after = clamp_arg(args, "after", nullptr, 40, 1, 2000);
+    segment_t *seg = getseg(raw_ea);
+    ea_t min_ea = seg != nullptr ? seg->start_ea : inf_get_min_ea();
+    ea_t max_ea = seg != nullptr ? seg->end_ea : inf_get_max_ea();
+    ea_t anchor = get_item_head(raw_ea);
+    if (anchor == BADADDR) anchor = raw_ea;
+    ea_t start = anchor;
+    for (int i = 0; i < before; ++i) {
+      ea_t prev = prev_head(start, min_ea);
+      if (prev == BADADDR || prev >= start) break;
+      start = prev;
+    }
+    ea_t ea = start;
+    int total_wanted = before + after;
+    while (ea < max_ea && static_cast<int>(rows.size()) < total_wanted) {
+      qstring text;
+      generate_disasm_line(&text, ea, GENDSM_REMOVE_TAGS);
+      rows.emplace_back(ea, text.c_str());
+      ea_t next = next_head(ea, max_ea);
+      if (next == BADADDR || next <= ea) break;
+      ea = next;
+    }
+    truncated = (ea < max_ea);
+    report_addr = anchor;
+  } else {
+    ea_t start = parse_function_start(args);
+    func = get_func(start);
+    if (func == nullptr) throw std::runtime_error("no function at " + hex_ea(start));
+    int max_lines = clamp_arg(args, "maxLines", "count", 200, 1, 5000);
+    ea_t ea = func->start_ea;
+    while (ea < func->end_ea && static_cast<int>(rows.size()) < max_lines) {
+      qstring text;
+      generate_disasm_line(&text, ea, GENDSM_REMOVE_TAGS);
+      rows.emplace_back(ea, text.c_str());
+      ea_t next = next_head(ea, func->end_ea);
+      if (next == BADADDR || next <= ea) break;
+      ea = next;
+    }
+    truncated = (ea < func->end_ea);
+    report_addr = func->start_ea;
   }
+
   Json out = Json::obj();
-  out["addr"] = Json::str(hex_ea(func->start_ea));
-  out["lines"] = std::move(lines);
-  out["truncated"] = Json::boolean(ea < func->end_ea);
+  out["addr"] = Json::str(hex_ea(report_addr));
+  out["mode"] = Json::str(use_window ? "window" : "function");
+  if (func != nullptr) out["function"] = Json::str(func_name(func->start_ea));
+  out["count"] = Json::integer(static_cast<long long>(rows.size()));
+  out["truncated"] = Json::boolean(truncated);
+  if (compact) {
+    std::string text;
+    for (size_t i = 0; i < rows.size(); ++i) {
+      if (i) text.push_back('\n');
+      text += hex_ea(rows[i].first) + ": " + rows[i].second;
+    }
+    out["text"] = Json::str(std::move(text));
+  } else {
+    Json lines = Json::arr();
+    for (const auto &r : rows) {
+      Json row = Json::obj();
+      row["addr"] = Json::str(hex_ea(r.first));
+      row["text"] = Json::str(r.second);
+      lines.push(std::move(row));
+    }
+    out["lines"] = std::move(lines);
+  }
   return out;
 }
 
@@ -380,6 +603,7 @@ Json xref_row(const char *direction, const char *kind, ea_t source, ea_t target)
   row["toName"] = to_name.empty() ? Json::nul() : Json::str(to_name.c_str());
   func_t *func = get_func(source);
   row["function"] = func == nullptr ? Json::nul() : Json::str(func_name(func->start_ea));
+  row["funcAddr"] = func == nullptr ? Json::nul() : Json::str(hex_ea(func->start_ea));
   return row;
 }
 
@@ -388,32 +612,46 @@ Json xrefs(const Json &args) {
   std::string direction = lower_copy(args.str_or("direction", "both"));
   std::string kind = lower_copy(args.str_or("kind", "both"));
   int max_items = clamp_arg(args, "max", nullptr, 200, 1, 5000);
+  bool unique_by_func = args.bool_or("uniqueByFunc", false);
+  std::string filter_func = lower_copy(args.str_or("filterFunc"));
+  std::unordered_set<ea_t> seen_funcs;
   Json rows = Json::arr();
+  auto try_push = [&](const char *dir, const char *k, ea_t src, ea_t dst) {
+    func_t *func = get_func(src);
+    if (!filter_func.empty()) {
+      if (func == nullptr) return;
+      if (lower_copy(func_name(func->start_ea)).find(filter_func) == std::string::npos) return;
+    }
+    if (unique_by_func && func != nullptr) {
+      if (!seen_funcs.insert(func->start_ea).second) return;
+    }
+    rows.push(xref_row(dir, k, src, dst));
+  };
   auto push_code_to = [&]() {
     ea_t ref = get_first_cref_to(ea);
     while (ref != BADADDR && static_cast<int>(rows.a.size()) < max_items) {
-      rows.push(xref_row("to", "code", ref, ea));
+      try_push("to", "code", ref, ea);
       ref = get_next_cref_to(ea, ref);
     }
   };
   auto push_data_to = [&]() {
     ea_t ref = get_first_dref_to(ea);
     while (ref != BADADDR && static_cast<int>(rows.a.size()) < max_items) {
-      rows.push(xref_row("to", "data", ref, ea));
+      try_push("to", "data", ref, ea);
       ref = get_next_dref_to(ea, ref);
     }
   };
   auto push_code_from = [&]() {
     ea_t ref = get_first_cref_from(ea);
     while (ref != BADADDR && static_cast<int>(rows.a.size()) < max_items) {
-      rows.push(xref_row("from", "code", ea, ref));
+      try_push("from", "code", ea, ref);
       ref = get_next_cref_from(ea, ref);
     }
   };
   auto push_data_from = [&]() {
     ea_t ref = get_first_dref_from(ea);
     while (ref != BADADDR && static_cast<int>(rows.a.size()) < max_items) {
-      rows.push(xref_row("from", "data", ea, ref));
+      try_push("from", "data", ea, ref);
       ref = get_next_dref_from(ea, ref);
     }
   };
@@ -477,22 +715,49 @@ struct call_collector : public ctree_parentee_t {
     row["callee"] = callee == BADADDR ? Json::nul() : Json::str(hex_ea(callee));
     row["calleeName"] = Json::str(callee_name);
     cexpr_t *p = parent_expr();
-    if (p != nullptr && is_assignment(p->op) && p->y == e && p->x != nullptr && p->x->op == cot_var) {
-      lvars_t *lvars = fn->get_lvars();
-      int idx = p->x->v.idx;
-      if (lvars != nullptr && idx >= 0 && idx < static_cast<int>(lvars->size())) {
-        const lvar_t &lv = (*lvars)[static_cast<size_t>(idx)];
-        row["assignedTo"] = Json::str(lv.name.c_str());
-        row["assignedNice"] = Json::boolean(lv.has_user_name() || lv.has_nice_name());
+    bool has_assigned = false;
+    if (p != nullptr && is_assignment(p->op) && p->y == e && p->x != nullptr) {
+      if (p->x->op == cot_var) {
+        lvars_t *lvars = fn->get_lvars();
+        int idx = p->x->v.idx;
+        if (lvars != nullptr && idx >= 0 && idx < static_cast<int>(lvars->size())) {
+          const lvar_t &lv = (*lvars)[static_cast<size_t>(idx)];
+          row["assignedTo"] = Json::str(lv.name.c_str());
+          row["assignedNice"] = Json::boolean(lv.has_user_name() || lv.has_nice_name());
+          has_assigned = true;
+        }
+      } else {
+        qstring lhs;
+        p->x->print1(&lhs, fn);
+        tag_remove(&lhs);
+        if (!lhs.empty()) {
+          row["assignedTo"] = Json::str(lhs.c_str());
+          row["assignedNice"] = Json::boolean(false);
+          has_assigned = true;
+        }
       }
     }
     Json args = Json::arr();
     if (e->a != nullptr) {
+      lvars_t *lvars = fn->get_lvars();
       for (size_t i = 0; i < e->a->size(); ++i) {
+        const carg_t &arg = (*e->a)[i];
         qstring pretty;
-        (*e->a)[i].print1(&pretty, fn);
+        arg.print1(&pretty, fn);
         tag_remove(&pretty);
         args.push(Json::str(pretty.c_str()));
+        // Also inspect out-pointer arguments (&lvar) when direct return assignment is absent.
+        if (!has_assigned && arg.op == cot_ref && arg.x != nullptr && arg.x->op == cot_var && lvars != nullptr) {
+          int idx = arg.x->v.idx;
+          if (idx >= 0 && idx < static_cast<int>(lvars->size())) {
+            const lvar_t &lv = (*lvars)[static_cast<size_t>(idx)];
+            if (lv.has_user_name() || lv.has_nice_name()) {
+              row["assignedTo"] = Json::str(lv.name.c_str());
+              row["assignedNice"] = Json::boolean(true);
+              has_assigned = true;
+            }
+          }
+        }
       }
     }
     row["args"] = std::move(args);
@@ -509,6 +774,7 @@ Json collect_calls(const Json &args) {
   walk.apply_to(&cfunc->body, nullptr);
   Json out = Json::obj();
   out["addr"] = Json::str(hex_ea(start));
+  out["name"] = Json::str(func_name(start));
   out["calls"] = std::move(walk.rows);
   out["truncated"] = Json::boolean(static_cast<int>(out.find("calls")->a.size()) >= walk.max_items);
   return out;
@@ -556,27 +822,492 @@ Json list_lvars(const Json &args) {
 Json list_strings(const Json &args) {
   int offset = clamp_arg(args, "offset", nullptr, 0, 0, 1000000);
   int count = clamp_arg(args, "count", nullptr, 100, 1, 1000);
-  std::string filter = lower_copy(args.str_or("filter"));
-  build_strlist();
-  std::vector<Json> rows;
-  size_t qty = get_strlist_qty();
-  for (size_t i = 0; i < qty; ++i) {
-    string_info_t item;
-    if (!get_strlist_item(&item, i)) continue;
-    qstring text;
-    get_strlit_contents(&text, item.ea, static_cast<size_t>(item.length), item.type, 0);
-    if (!filter.empty() && lower_copy(text.c_str()).find(filter) == std::string::npos) continue;
-    Json row = Json::obj();
-    row["addr"] = Json::str(hex_ea(item.ea));
-    row["text"] = Json::str(text.c_str());
-    rows.push_back(std::move(row));
+  std::string raw_filter = args.str_or("filter");
+  std::string filter = lower_copy(raw_filter);
+  bool regex_mode = args.bool_or("regex", false);
+  bool with_xrefs = args.bool_or("withXrefs", false);
+  std::unique_ptr<std::regex> compiled;
+  if (regex_mode && !raw_filter.empty()) {
+    compiled = std::make_unique<std::regex>(raw_filter, std::regex::ECMAScript | std::regex::icase);
+  }
+  ensure_strings_cache();
+  std::vector<size_t> matched;
+  for (size_t i = 0; i < g_strings_cache.size(); ++i) {
+    const auto &item = g_strings_cache[i];
+    if (compiled) {
+      if (!std::regex_search(item.text, *compiled)) continue;
+    } else if (!filter.empty()) {
+      if (item.folded.find(filter) == std::string::npos) continue;
+    }
+    matched.push_back(i);
   }
   Json page = Json::arr();
-  for (int i = offset; i < static_cast<int>(rows.size()) && i < offset + count; ++i) page.push(rows[static_cast<size_t>(i)]);
+  for (int i = offset; i < static_cast<int>(matched.size()) && i < offset + count; ++i) {
+    const auto &item = g_strings_cache[matched[static_cast<size_t>(i)]];
+    Json row = Json::obj();
+    row["addr"] = Json::str(hex_ea(item.ea));
+    row["text"] = Json::str(item.text);
+    if (with_xrefs) {
+      Json refs = Json::arr();
+      ea_t ref = get_first_dref_to(item.ea);
+      while (ref != BADADDR && refs.a.size() < 8) {
+        Json r = Json::obj();
+        r["from"] = Json::str(hex_ea(ref));
+        func_t *f = get_func(ref);
+        r["function"] = f == nullptr ? Json::nul() : Json::str(func_name(f->start_ea));
+        r["funcAddr"] = f == nullptr ? Json::nul() : Json::str(hex_ea(f->start_ea));
+        refs.push(std::move(r));
+        ref = get_next_dref_to(item.ea, ref);
+      }
+      row["xrefs"] = std::move(refs);
+    }
+    page.push(std::move(row));
+  }
   Json out = Json::obj();
   out["data"] = std::move(page);
-  out["nextOffset"] = (offset + count < static_cast<int>(rows.size())) ? Json::integer(offset + count) : Json::nul();
-  out["total"] = Json::integer(static_cast<long long>(rows.size()));
+  out["nextOffset"] = (offset + count < static_cast<int>(matched.size())) ? Json::integer(offset + count) : Json::nul();
+  out["total"] = Json::integer(static_cast<long long>(matched.size()));
+  return out;
+}
+
+uval_t parse_uval_arg(const Json *v, const char *name) {
+  if (v == nullptr) throw std::runtime_error(std::string(name) + " is required");
+  if (v->type == Json::NUM) return static_cast<uval_t>(static_cast<unsigned long long>(v->n));
+  if (v->type == Json::STR) {
+    std::string s = trim_copy(v->s);
+    if (s.empty()) throw std::runtime_error(std::string(name) + " is required");
+    char *end = nullptr;
+    unsigned long long parsed = std::strtoull(s.c_str(), &end, 0);
+    if (end != s.c_str() && *end == 0) return static_cast<uval_t>(parsed);
+  }
+  throw std::runtime_error(std::string("invalid integer for ") + name);
+}
+
+bool select_x86_imm_needle(uval_t value, uint8_t needle[8], size_t *needle_len) {
+  processor_t *ph = get_ph();
+  if (ph == nullptr || ph->id != PLFM_386 || inf_is_be()) return false;
+  if (!inf_is_64bit()) {
+    if (value > 0xFFFFFFFFULL) return false;
+    uint32_t v32 = static_cast<uint32_t>(value);
+    // 1-byte sign-extended imm8 range (-128..127) cannot be prefiltered cleanly with >=2 bytes.
+    if (v32 <= 0x7FU || v32 >= 0xFFFFFF80U) return false;
+    if (v32 <= 0xFFFFU) {
+      // Matches both imm16 (b0,b1) and imm32 (b0,b1,0,0).
+      needle[0] = static_cast<uint8_t>(v32 & 0xFFU);
+      needle[1] = static_cast<uint8_t>((v32 >> 8) & 0xFFU);
+      *needle_len = 2;
+      return true;
+    }
+    // 0x10000..0xFFFFFF7F must appear verbatim as 4-byte LE imm32.
+    needle[0] = static_cast<uint8_t>(v32 & 0xFFU);
+    needle[1] = static_cast<uint8_t>((v32 >> 8) & 0xFFU);
+    needle[2] = static_cast<uint8_t>((v32 >> 16) & 0xFFU);
+    needle[3] = static_cast<uint8_t>((v32 >> 24) & 0xFFU);
+    *needle_len = 4;
+    return true;
+  }
+  // x86-64:
+  if (value <= 0x7FULL || value >= 0xFFFFFFFFFFFFFF80ULL) return false;
+  if (value <= 0xFFFFULL) {
+    needle[0] = static_cast<uint8_t>(value & 0xFFULL);
+    needle[1] = static_cast<uint8_t>((value >> 8) & 0xFFULL);
+    *needle_len = 2;
+    return true;
+  }
+  if (value <= 0xFFFFFF7FULL || value >= 0xFFFFFFFF80000000ULL) {
+    uint32_t v32 = static_cast<uint32_t>(value & 0xFFFFFFFFULL);
+    needle[0] = static_cast<uint8_t>(v32 & 0xFFU);
+    needle[1] = static_cast<uint8_t>((v32 >> 8) & 0xFFU);
+    needle[2] = static_cast<uint8_t>((v32 >> 16) & 0xFFU);
+    needle[3] = static_cast<uint8_t>((v32 >> 24) & 0xFFU);
+    *needle_len = 4;
+    return true;
+  }
+  for (int i = 0; i < 8; ++i) {
+    needle[i] = static_cast<uint8_t>((value >> (i * 8)) & 0xFFULL);
+  }
+  *needle_len = 8;
+  return true;
+}
+
+Json search_imm_tool(const Json &args) {
+  uval_t value = parse_uval_arg(args.find("value"), "value");
+  int limit = clamp_arg(args, "limit", "max", 50, 1, 500);
+  bool unique_by_func = args.bool_or("uniqueByFunc", false);
+  bool code_only = args.bool_or("codeOnly", true);
+  ea_t start_ea = inf_get_min_ea();
+  if (const Json *start = args.find("start"); start != nullptr && start->type == Json::STR && !start->s.empty()) {
+    start_ea = parse_address(start);
+  }
+  Json hits = Json::arr();
+  std::unordered_set<ea_t> seen_funcs;
+  bool truncated = false;
+  ea_t next_ea = BADADDR;
+  // Returns false if hit was skipped due to uniqueByFunc, or sets truncated if limit already reached.
+  auto try_record_hit = [&](ea_t hit_ea, int opnum) -> bool {
+    func_t *func = get_func(hit_ea);
+    if (unique_by_func && func != nullptr) {
+      if (seen_funcs.count(func->start_ea)) return true;
+    }
+    if (static_cast<int>(hits.a.size()) >= limit) {
+      truncated = true;
+      next_ea = hit_ea;
+      return false;
+    }
+    if (unique_by_func && func != nullptr) {
+      seen_funcs.insert(func->start_ea);
+    }
+    qstring dis;
+    generate_disasm_line(&dis, hit_ea, GENDSM_REMOVE_TAGS);
+    Json row = Json::obj();
+    row["addr"] = Json::str(hex_ea(hit_ea));
+    row["opnum"] = Json::integer(opnum);
+    row["function"] = func == nullptr ? Json::nul() : Json::str(func_name(func->start_ea));
+    row["funcAddr"] = func == nullptr ? Json::nul() : Json::str(hex_ea(func->start_ea));
+    row["text"] = Json::str(dis.c_str());
+    hits.push(std::move(row));
+    return true;
+  };
+  auto check_ea_direct = [&](ea_t ea) -> bool {
+    if (!is_code(get_flags(ea))) return true;
+    insn_t insn;
+    if (decode_insn(&insn, ea) > 0) {
+      for (int i = 0; i < UA_MAXOP; ++i) {
+        if (insn.ops[i].type == o_void) break;
+        if (insn.ops[i].type == o_imm && insn.ops[i].value == value) {
+          return try_record_hit(ea, i);
+        }
+      }
+    }
+    return true;
+  };
+
+  uint8_t needle[8] = {};
+  size_t needle_len = 0;
+  std::string engine = "find_imm";
+
+  if (code_only && select_x86_imm_needle(value, needle, &needle_len)) {
+    engine = "exec-byte-prefilter";
+    ensure_exec_segs_cache();
+    bool is64 = inf_is_64bit();
+    uint32_t v32 = static_cast<uint32_t>(value);
+    for (const auto &seg : g_exec_segs) {
+      if (truncated) break;
+      if (seg.end <= start_ea || seg.bytes.size() < needle_len) continue;
+      size_t pos = (start_ea > seg.start) ? static_cast<size_t>(start_ea - seg.start) : 0;
+      const uint8_t *base = seg.bytes.data();
+      size_t max_pos = seg.bytes.size() - needle_len;
+      ea_t last_head = BADADDR;
+      while (pos <= max_pos) {
+        const void *found = std::memchr(base + pos, needle[0], (max_pos - pos) + 1);
+        if (found == nullptr) break;
+        size_t idx = static_cast<size_t>(static_cast<const uint8_t *>(found) - base);
+        pos = idx + 1;
+        if (std::memcmp(base + idx, needle, needle_len) != 0) continue;
+
+        ea_t match_ea = seg.start + static_cast<ea_t>(idx);
+        ea_t head = get_item_head(match_ea);
+        if (head == BADADDR || head < start_ea || head == last_head) continue;
+        last_head = head;
+        if (!is_code(get_flags(head))) continue;
+
+        insn_t insn;
+        if (decode_insn(&insn, head) <= 0) continue;
+        int matched_op = -1;
+        for (int i = 0; i < UA_MAXOP; ++i) {
+          if (insn.ops[i].type == o_void) break;
+          if (insn.ops[i].type == o_imm) {
+            uval_t opv = insn.ops[i].value;
+            if (opv == value || (!is64 && static_cast<uint32_t>(opv) == v32)) {
+              matched_op = i;
+              break;
+            }
+          }
+        }
+        if (matched_op >= 0) {
+          if (!try_record_hit(head, matched_op)) break;
+        }
+      }
+    }
+  } else {
+    int flags = SEARCH_DOWN | SEARCH_NOBRK | SEARCH_NOSHOW;
+    if (code_only) {
+      for (int si = 0; si < get_segm_qty() && !truncated; ++si) {
+        segment_t *seg = getnseg(si);
+        if (seg == nullptr || seg->end_ea <= start_ea) continue;
+        if ((seg->perm & SEGPERM_EXEC) == 0) continue;
+        ea_t cur = std::max(seg->start_ea, start_ea);
+        if (!check_ea_direct(cur)) break;
+        while (cur < seg->end_ea) {
+          int opnum = -1;
+          ea_t found = find_imm(cur, flags, value, &opnum);
+          if (found == BADADDR || found >= seg->end_ea) break;
+          cur = found;
+          if (!is_code(get_flags(found))) continue;
+          if (!try_record_hit(found, opnum)) break;
+        }
+      }
+    } else {
+      if (check_ea_direct(start_ea)) {
+        ea_t cur = start_ea;
+        while (true) {
+          int opnum = -1;
+          ea_t found = find_imm(cur, flags, value, &opnum);
+          if (found == BADADDR) break;
+          if (!try_record_hit(found, opnum)) break;
+          cur = found;
+        }
+      }
+    }
+  }
+  Json out = Json::obj();
+  out["value"] = Json::integer(static_cast<long long>(value));
+  out["hex"] = Json::str(hex_ea(value));
+  out["codeOnly"] = Json::boolean(code_only);
+  out["engine"] = Json::str(engine);
+  out["n"] = Json::integer(static_cast<long long>(hits.a.size()));
+  out["hits"] = std::move(hits);
+  out["truncated"] = Json::boolean(truncated);
+  if (truncated && next_ea != BADADDR) out["nextStart"] = Json::str(hex_ea(next_ea));
+  return out;
+}
+
+Json search_bytes_tool(const Json &args) {
+  std::string pattern = trim_copy(args.str_or("pattern"));
+  if (pattern.empty()) throw std::runtime_error("pattern is required");
+  int limit = clamp_arg(args, "limit", "max", 50, 1, 500);
+  bool code_only = args.bool_or("codeOnly", false);
+  ea_t start_ea = inf_get_min_ea();
+  if (const Json *start = args.find("start"); start != nullptr && start->type == Json::STR && !start->s.empty()) {
+    start_ea = parse_address(start);
+  }
+  compiled_binpat_vec_t bbv;
+  qstring errbuf;
+  if (!parse_binpat_str(&bbv, start_ea, pattern.c_str(), 16, PBSENC_DEF1BPU, &errbuf)) {
+    throw std::runtime_error(std::string("invalid byte pattern: ") + (errbuf.empty() ? pattern : std::string(errbuf.c_str())));
+  }
+  Json hits = Json::arr();
+  bool truncated = false;
+  ea_t next_ea = BADADDR;
+  int flags = BIN_SEARCH_FORWARD | BIN_SEARCH_NOBREAK | BIN_SEARCH_NOSHOW;
+  for (int i = 0; i < get_segm_qty(); ++i) {
+    segment_t *seg = getnseg(i);
+    if (seg == nullptr || seg->end_ea <= start_ea) continue;
+    if (code_only && (seg->perm & SEGPERM_EXEC) == 0) continue;
+    ea_t cur = std::max(seg->start_ea, start_ea);
+    while (cur < seg->end_ea) {
+      ea_t found = bin_search(cur, seg->end_ea, bbv, flags);
+      if (found == BADADDR) break;
+      if (static_cast<int>(hits.a.size()) >= limit) {
+        truncated = true;
+        next_ea = found;
+        break;
+      }
+      Json row = Json::obj();
+      row["addr"] = Json::str(hex_ea(found));
+      func_t *func = get_func(found);
+      row["function"] = func == nullptr ? Json::nul() : Json::str(func_name(func->start_ea));
+      row["funcAddr"] = func == nullptr ? Json::nul() : Json::str(hex_ea(func->start_ea));
+      qstring seg_name;
+      get_segm_name(&seg_name, seg);
+      if (!seg_name.empty()) row["segment"] = Json::str(seg_name.c_str());
+      qstring dis;
+      generate_disasm_line(&dis, found, GENDSM_REMOVE_TAGS);
+      row["text"] = Json::str(dis.c_str());
+      hits.push(std::move(row));
+      cur = found + 1;
+    }
+    if (truncated) break;
+  }
+  Json out = Json::obj();
+  out["pattern"] = Json::str(pattern);
+  out["n"] = Json::integer(static_cast<long long>(hits.a.size()));
+  out["hits"] = std::move(hits);
+  out["truncated"] = Json::boolean(truncated);
+  if (truncated && next_ea != BADADDR) out["nextStart"] = Json::str(hex_ea(next_ea));
+  return out;
+}
+
+void append_utf8(std::string &out, uint32_t cp) {
+  if (cp < 0x80) {
+    out.push_back(static_cast<char>(cp));
+  } else if (cp < 0x800) {
+    out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  } else if (cp < 0x10000) {
+    out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+    out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  } else {
+    out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+    out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  }
+}
+
+Json read_string_tool(const Json &args) {
+  ea_t ea = parse_address(addr_arg(args));
+  std::string enc = lower_copy(args.str_or("encoding", "auto"));
+  int max_len = clamp_arg(args, "maxLen", "size", 512, 1, 8192);
+  std::vector<unsigned char> buf(static_cast<size_t>(max_len * 2));
+  ssize_t got = get_bytes(buf.data(), static_cast<ssize_t>(buf.size()), ea);
+  if (got <= 0) throw std::runtime_error("unable to read bytes at " + hex_ea(ea));
+  buf.resize(static_cast<size_t>(got));
+
+  std::string actual_enc = enc;
+  if (actual_enc == "auto") {
+    if (buf.size() >= 4 && buf[0] >= 0x20 && buf[0] < 0x7F && buf[1] == 0 && (buf[2] == 0 || (buf[2] >= 0x20 && buf[3] == 0))) {
+      actual_enc = "utf16";
+    } else {
+      actual_enc = "ascii";
+    }
+  }
+
+  std::string text;
+  if (actual_enc == "utf16" || actual_enc == "utf16le") {
+    actual_enc = "utf16le";
+    for (size_t i = 0; i + 1 < buf.size() && static_cast<int>(i / 2) < max_len; i += 2) {
+      uint16_t ch = static_cast<uint16_t>(buf[i]) | (static_cast<uint16_t>(buf[i + 1]) << 8);
+      if (ch == 0) break;
+      append_utf8(text, ch);
+    }
+  } else {
+    for (size_t i = 0; i < buf.size() && static_cast<int>(i) < max_len; ++i) {
+      if (buf[i] == 0) break;
+      if (actual_enc == "utf8" || (buf[i] >= 0x20 && buf[i] < 0x7F) || buf[i] == '\n' || buf[i] == '\r' || buf[i] == '\t') {
+        text.push_back(static_cast<char>(buf[i]));
+      } else {
+        static const char *hexd = "0123456789abcdef";
+        text += "\\x";
+        text.push_back(hexd[buf[i] >> 4]);
+        text.push_back(hexd[buf[i] & 0xF]);
+      }
+    }
+  }
+  Json out = Json::obj();
+  out["addr"] = Json::str(hex_ea(ea));
+  out["encoding"] = Json::str(actual_enc);
+  out["length"] = Json::integer(static_cast<long long>(text.size()));
+  out["text"] = Json::str(std::move(text));
+  return out;
+}
+
+Json read_table_tool(const Json &args) {
+  ea_t ea = parse_address(addr_arg(args));
+  int count = clamp_arg(args, "count", nullptr, 32, 1, 2000);
+  int entry_size = clamp_arg(args, "entrySize", "width", inf_is_64bit() ? 8 : 4, 1, 8);
+  if (entry_size != 1 && entry_size != 2 && entry_size != 4 && entry_size != 8) {
+    throw std::runtime_error("entrySize must be 1, 2, 4, or 8");
+  }
+  bool resolve = args.bool_or("resolveNames", true);
+  std::vector<unsigned char> buf(static_cast<size_t>(count) * static_cast<size_t>(entry_size));
+  ssize_t got = get_bytes(buf.data(), static_cast<ssize_t>(buf.size()), ea);
+  if (got < entry_size) throw std::runtime_error("unable to read table at " + hex_ea(ea));
+  int actual = static_cast<int>(got / entry_size);
+  Json rows = Json::arr();
+  for (int i = 0; i < actual; ++i) {
+    uint64_t val = 0;
+    for (int b = 0; b < entry_size; ++b) {
+      val |= static_cast<uint64_t>(buf[static_cast<size_t>(i * entry_size + b)]) << (b * 8);
+    }
+    Json row = Json::obj();
+    row["index"] = Json::integer(i);
+    row["entryAddr"] = Json::str(hex_ea(ea + static_cast<ea_t>(i * entry_size)));
+    row["value"] = Json::integer(static_cast<long long>(val));
+    row["hex"] = Json::str(hex_ea(static_cast<ea_t>(val)));
+    if (resolve && (entry_size == 4 || entry_size == 8) && val != 0) {
+      ea_t ptr = static_cast<ea_t>(val);
+      qstring nm = get_name(ptr);
+      if (!nm.empty()) row["name"] = Json::str(nm.c_str());
+      func_t *f = get_func(ptr);
+      if (f != nullptr && f->start_ea == ptr) row["function"] = Json::str(func_name(f->start_ea));
+    }
+    rows.push(std::move(row));
+  }
+  Json out = Json::obj();
+  out["addr"] = Json::str(hex_ea(ea));
+  out["entrySize"] = Json::integer(entry_size);
+  out["count"] = Json::integer(actual);
+  out["entries"] = std::move(rows);
+  return out;
+}
+
+Json get_type_tool(const Json &args) {
+  std::string name = trim_copy(args.str_or("name"));
+  std::string filter = lower_copy(args.str_or("filter"));
+  if (!name.empty()) {
+    tinfo_t tif;
+    if (!tif.get_named_type(get_idati(), name.c_str())) {
+      throw std::runtime_error("type not found: " + name);
+    }
+    Json out = Json::obj();
+    out["name"] = Json::str(name);
+    size_t sz = tif.get_size();
+    out["size"] = (sz == BADSIZE) ? Json::nul() : Json::integer(static_cast<long long>(sz));
+    qstring decl;
+    tif.print(&decl, name.c_str(), PRTYPE_DEF | PRTYPE_TYPE | PRTYPE_1LINE);
+    if (!decl.empty()) out["decl"] = Json::str(decl.c_str());
+    if (tif.is_forward_decl()) {
+      out["kind"] = Json::str("forward_decl");
+      return out;
+    }
+
+    udt_type_data_t udt;
+    if (tif.get_udt_details(&udt)) {
+      out["kind"] = Json::str(udt.is_union ? "union" : "struct");
+      Json members = Json::arr();
+      for (size_t i = 0; i < udt.size(); ++i) {
+        const udm_t &m = udt[i];
+        Json row = Json::obj();
+        row["name"] = Json::str(m.name.c_str());
+        row["offset"] = Json::integer(static_cast<long long>(m.offset / 8));
+        row["offsetHex"] = Json::str(hex_ea(static_cast<ea_t>(m.offset / 8)));
+        row["size"] = Json::integer(static_cast<long long>(m.size / 8));
+        qstring mtype;
+        m.type.print(&mtype);
+        row["type"] = Json::str(mtype.c_str());
+        members.push(std::move(row));
+      }
+      out["members"] = std::move(members);
+      return out;
+    }
+    enum_type_data_t ei;
+    if (tif.get_enum_details(&ei)) {
+      out["kind"] = Json::str("enum");
+      Json members = Json::arr();
+      for (size_t i = 0; i < ei.size(); ++i) {
+        Json row = Json::obj();
+        row["name"] = Json::str(ei[i].name.c_str());
+        row["value"] = Json::integer(static_cast<long long>(ei[i].value));
+        members.push(std::move(row));
+      }
+      out["members"] = std::move(members);
+      return out;
+    }
+    out["kind"] = Json::str("typedef");
+    return out;
+  }
+
+  int offset = clamp_arg(args, "offset", nullptr, 0, 0, 1000000);
+  int count = clamp_arg(args, "count", nullptr, 100, 1, 1000);
+  uint32 max_ord = get_ordinal_limit(get_idati());
+  std::vector<std::string> matched;
+  for (uint32 ord = 1; ord < max_ord; ++ord) {
+    const char *tn = get_numbered_type_name(get_idati(), ord);
+    if (tn == nullptr || tn[0] == 0) continue;
+    std::string s(tn);
+    if (!filter.empty() && lower_copy(s).find(filter) == std::string::npos) continue;
+    matched.push_back(std::move(s));
+  }
+  Json page = Json::arr();
+  for (int i = offset; i < static_cast<int>(matched.size()) && i < offset + count; ++i) {
+    page.push(Json::str(matched[static_cast<size_t>(i)]));
+  }
+  Json out = Json::obj();
+  out["data"] = std::move(page);
+  out["nextOffset"] = (offset + count < static_cast<int>(matched.size())) ? Json::integer(offset + count) : Json::nul();
+  out["total"] = Json::integer(static_cast<long long>(matched.size()));
   return out;
 }
 
@@ -1012,12 +1743,14 @@ bool open_database(const std::string &path, std::string &error) {
   }
   g_open = true;
   g_dirty = false;
+  reset_caches();
   ensure_hexrays();
   return true;
 }
 
 void close_database() {
   if (!g_open) return;
+  reset_caches();
   if (g_hexrays) {
     term_hexrays_plugin();
     g_hexrays = false;
@@ -1082,6 +1815,7 @@ Json execute_tool(const std::string &name, const Json &args, const std::string &
   if (name == "analysis.list_functions") return list_functions(args);
   if (name == "analysis.get_function") return get_function(args);
   if (name == "analysis.decompile") return decompile_function(args);
+  if (name == "analysis.decompile_batch") return decompile_batch(args);
   if (name == "analysis.disassemble") return disassemble(args);
   if (name == "analysis.xrefs") return xrefs(args);
   if (name == "analysis.calls") return collect_calls(args);
@@ -1090,6 +1824,11 @@ Json execute_tool(const std::string &name, const Json &args, const std::string &
   if (name == "analysis.list_strings") return list_strings(args);
   if (name == "analysis.list_imports") return list_imports(args);
   if (name == "analysis.get_bytes") return get_bytes_tool(args);
+  if (name == "analysis.read_string") return read_string_tool(args);
+  if (name == "analysis.read_table") return read_table_tool(args);
+  if (name == "analysis.get_type") return get_type_tool(args);
+  if (name == "analysis.search_imm") return search_imm_tool(args);
+  if (name == "analysis.search_bytes") return search_bytes_tool(args);
   if (name == "analysis.rename") return rename_tool(args);
   if (name == "analysis.set_comment") return set_comment_tool(args);
   if (name == "analysis.search_text") return search_text(args);

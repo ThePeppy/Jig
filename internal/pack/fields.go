@@ -262,8 +262,11 @@ func filterCodec(rows []codecRow, depth int, category string, packetID int, hand
 func loadCodec(paths []string) ([]codecRow, error) {
 	var all []codecRow
 	for _, path := range paths {
-		rows, err := readCodecTSV(path)
+		rows, err := codecTSVCache.getOrLoad(path, readCodecTSV)
 		if err != nil {
+			if os.IsNotExist(err) {
+				return nil, fmt.Errorf("打不开 codec %s", path)
+			}
 			return nil, err
 		}
 		all = append(all, rows...)

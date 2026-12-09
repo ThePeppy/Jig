@@ -396,29 +396,126 @@ func (m *Manager) AttachedPacks() []*pack.Pack {
 	return out
 }
 
+// ResolveReadyID resolves an explicit session id, alias, target name, or pack id
+// to a canonical ready session ID. Empty ref succeeds only when exactly one ready session exists.
+func (m *Manager) ResolveReadyID(ref string) (string, error) {
+	s, err := m.readySession(ref)
+	if err != nil {
+		return "", err
+	}
+	return s.ID, nil
+}
+
 func (m *Manager) readySession(id string) (*Session, error) {
-	if id == "" {
-		ready := 0
-		var only *Session
-		for _, s := range m.Sessions() {
-			if s.State == StateReady {
-				ready++
-				only = s
-			}
+	ref := strings.TrimSpace(id)
+	all := m.Sessions()
+	var readyList []*Session
+	for _, s := range all {
+		if s.State == StateReady {
+			readyList = append(readyList, s)
 		}
-		if ready == 1 {
-			return only, nil
+	}
+	if ref == "" {
+		if len(readyList) == 1 {
+			return readyList[0], nil
 		}
-		if ready == 0 {
+		if len(readyList) == 0 {
 			return nil, fmt.Errorf("no active idalib session found")
 		}
-		return nil, fmt.Errorf("instanceId is required when more than one session is open")
+		return nil, fmt.Errorf("instanceId is required when more than one session is open (%s)", formatSessionChoices(readyList))
 	}
-	s, ok := m.Get(id)
-	if !ok {
-		return nil, fmt.Errorf("no active idalib session found")
+	// 1. Exact session ID match (including non-ready sessions via Get for compatibility).
+	if s, ok := m.Get(ref); ok {
+		return s, nil
 	}
-	return s, nil
+	// 2. Exact case-insensitive match against PackID, TargetName, file stem, or metadata alias.
+	lower := strings.ToLower(ref)
+	var exact []*Session
+	for _, s := range readyList {
+		if matchesSessionExact(s, lower) {
+			exact = append(exact, s)
+		}
+	}
+	if len(exact) == 1 {
+		return exact[0], nil
+	}
+	if len(exact) > 1 {
+		return nil, fmt.Errorf("ambiguous target %q (%s)", ref, formatSessionChoices(exact))
+	}
+	// 3. Unique case-insensitive substring match against TargetName, PackID, or metadata alias.
+	var partial []*Session
+	for _, s := range readyList {
+		if matchesSessionPartial(s, lower) {
+			partial = append(partial, s)
+		}
+	}
+	if len(partial) == 1 {
+		return partial[0], nil
+	}
+	if len(partial) > 1 {
+		return nil, fmt.Errorf("ambiguous target %q (%s)", ref, formatSessionChoices(partial))
+	}
+	return nil, fmt.Errorf("no active idalib session found for %q (%s)", ref, formatSessionChoices(readyList))
+}
+
+func matchesSessionExact(s *Session, lower string) bool {
+	s.mu.Lock()
+	packID := s.PackID
+	target := s.TargetName
+	alias := stringField(s.Metadata, "alias")
+	s.mu.Unlock()
+	if packID != "" && strings.ToLower(packID) == lower {
+		return true
+	}
+	if target != "" {
+		tl := strings.ToLower(target)
+		if tl == lower {
+			return true
+		}
+		stem := strings.TrimSuffix(tl, filepath.Ext(tl))
+		if stem == lower {
+			return true
+		}
+	}
+	if alias != "" && strings.ToLower(alias) == lower {
+		return true
+	}
+	return false
+}
+
+func matchesSessionPartial(s *Session, lower string) bool {
+	s.mu.Lock()
+	packID := s.PackID
+	target := s.TargetName
+	alias := stringField(s.Metadata, "alias")
+	s.mu.Unlock()
+	if packID != "" && strings.Contains(strings.ToLower(packID), lower) {
+		return true
+	}
+	if target != "" && strings.Contains(strings.ToLower(target), lower) {
+		return true
+	}
+	if alias != "" && strings.Contains(strings.ToLower(alias), lower) {
+		return true
+	}
+	return false
+}
+
+func formatSessionChoices(list []*Session) string {
+	if len(list) == 0 {
+		return "none ready"
+	}
+	parts := make([]string, 0, len(list))
+	for _, s := range list {
+		s.mu.Lock()
+		label := s.ID + ":" + s.TargetName
+		if s.PackID != "" {
+			label += " [pack=" + s.PackID + "]"
+		}
+		s.mu.Unlock()
+		parts = append(parts, label)
+	}
+	return strings.Join(parts, ", ")
 }
 
 // Register tracks a pre-constructed session.

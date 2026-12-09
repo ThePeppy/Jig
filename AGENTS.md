@@ -62,15 +62,20 @@ MCP 名到 worker 名：
 - `ida_ping_target` → `target.ping`
 - `ida_get_metadata` → `target.get_metadata`
 - `ida_save_target` → `session.save`；另有 `session.start_auto_analysis` / `session.stop_auto_analysis` / `session.close`
-- `ida_list_functions` 等 → `analysis.*`（`list_functions` `get_function` `decompile` `disassemble` `xrefs` `calls` `callees` `lvars` `list_strings` `list_imports` `get_bytes` `search_text` `rename` `set_comment`）
+- `ida_list_functions` 等 → `analysis.*`（`list_functions` `get_function` `decompile` `decompile_batch` `disassemble` `xrefs` `calls` `callees` `lvars` `list_strings` `list_imports` `get_bytes` `read_string` `read_table` `get_type` `search_imm` `search_bytes` `search_text` `rename` `set_comment`）
 
-对外清单是 `toolDefinitionsFor`。地址类工具的入参是 `address`，`query` 仍是别名。`create` 默认 false，不在地址上发明函数。`ida_decompile` 默认等 Hex-Rays（不再 `DECOMP_NO_WAIT`），并带 `lvars`。`ida_rename` 的 `kind=lvar` 需要 `oldName`。worker 调用超时 60s。同一 `OpenPath` 已有会话则复用。
+对外清单是 `toolDefinitionsFor`。地址类工具的入参是 `address`，`query` 仍是别名；会话目标支持 `instanceId` 或可读别名 `target`（按 session ID → `packId`/`targetName`/去扩展名/metadata `alias` → 唯一子串解析）；传入未声明的未知参数会被 MCP 层立即拒绝并返回合法参数清单。`create` 默认 false，不在地址上发明函数。`ida_decompile` 默认等 Hex-Rays（不再 `DECOMP_NO_WAIT`）、默认不附带 `lvars`（按需传 `includeLvars=true`），支持 `startLine`/`endLine`/`maxLines`/`grep` 分片过滤；`ida_disassemble` 对函数内部地址或传 `before`/`after` 时自动切换窗口模式且默认输出紧凑文本（`compact=true`）；`ida_list_strings` 按库缓存并支持 `regex`/`withXrefs`。`ida_rename` 的 `kind=lvar` 需要 `oldName`。worker 调用超时 90s。同一 `OpenPath` 已有会话则复用。
 
 ## 分析包
 
-项目旁一份 `pack.json`，挂到当前会话，不换 Jig、不换 IDA。`tools/list` 在挂上后多出包里的工具，卸下后消失；挂/卸/关会话后推 `notifications/tools/list_changed`，客户端必须重拉清单。包不能对核心工具改名，也不能打开 IDA、写窗口或扫目录。
+项目旁一份 `pack.json`，挂到当前会话，不换 Jig、不换 IDA。`tools/list` 在挂上后多出包里的工具，卸下后消失；挂/卸/关会话后推 `notifications/tools/list_changed`，客户端必须重拉清单。包不能对核心工具改名，也不能打开 IDA、写窗口或扫目录。TSV（catalog/codec/strings）按 `(path, modTime, size)` 在 `internal/pack` 内缓存。多会话下调用包工具省略 `instanceId`/`target` 时自动匹配唯一挂载该工具的会话。
 
-现有 kind 只有 `fields_from_calls`：用 codec TSV（depth 默认 0）排字段，对 **call_va 所在函数** 跑 `analysis.calls` 取 lvar 名。不要只反编译 `handler_va`——那经常是旁边的失败提示 stub。Agent 用 `category`+`packetId` 或 handler `address`。命名写回仍走 `ida_rename`。
+支持 5 种通用 `kind`（全部靠 `pack.json` 参数化，Jig 核心不硬编码项目细节）：
+- `fields_from_calls`：用 codec TSV（depth 默认 0）排字段，支持 `packetName` / `category`+`packetId` / `address`，对 **call_va 所在函数** 跑 `analysis.calls` 取 lvar 名。命名写回仍走 `ida_rename`。
+- `packet_dossier`：一包全息档案——整合静态 handler 与字段、带字符串表内联注释的 handler 反编译与错误码表、基于立即数检索的 C2S 发包点/动态注册与栈前缀告警、以及可选参考会话（`refTarget`）历史对照检索。
+- `error_table`：提取处理函数错误分支并关联字符串表原文，或按 `dstrIds` 批量翻译。
+- `c2s_senders`：通过 `search_imm` + 局部反汇编窗口匹配发包封装/动态注册函数，输出 1-hop callers、栈前缀告警与可选反编译。
+- `string_lookup`：按 `id`/`ids`/`query` 检索外部字符串表（`id\ttext`），可选 `findXrefs=true` 查二进制立即数引用。
 
 失败是工具错误，不是 worker 退出。
 

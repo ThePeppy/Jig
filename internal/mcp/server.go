@@ -134,9 +134,9 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 			"serverInfo": map[string]any{
 				"name":    "jig",
 				"title":   "Jig",
-				"version": "0.2.0",
+				"version": "0.3.0",
 			},
-			"instructions": "Address tools accept address or query. Pass instanceId when more than one session is ready. ida_open may take pack; otherwise ida_attach_pack. Pack tools appear on tools/list after attach and disappear on detach; clients must honor notifications/tools/list_changed. Default decompile waits for Hex-Rays; create=false does not invent functions.",
+			"instructions": "Address tools accept address or query. Pass instanceId or target (readable alias: packId, binary stem, or session id) when more than one session is ready. Unknown argument keys are rejected immediately. ida_decompile omits lvars by default (pass includeLvars=true) and supports startLine/endLine/maxLines/grep. ida_disassemble auto-switches to window mode for mid-function addresses. Pack tools appear on tools/list after attach and honor notifications/tools/list_changed.",
 		}))
 	case "ping":
 		writeJSON(w, http.StatusOK, rpcResult(req.ID, map[string]any{}))
@@ -226,13 +226,27 @@ func (s *Server) callTool(ctx context.Context, params map[string]any) map[string
 }
 
 func (s *Server) dispatchTool(ctx context.Context, name string, args map[string]any) (any, string, error) {
-	instanceID, _ := args["instanceId"].(string)
+	if def, isCore := coreToolByName(name); isCore {
+		props := def.properties
+		if props == nil {
+			props = map[string]any{}
+		}
+		if err := validateArgsAgainstSchema(name, map[string]any{"properties": props}, args); err != nil {
+			return nil, "", err
+		}
+	}
+
+	instanceRef := stringArg(args, "instanceId", "target")
 
 	switch name {
 	case "ida_list_targets":
 		var list []map[string]any
 		for _, sess := range s.Sessions.Sessions() {
-			list = append(list, map[string]any{
+			alias := ""
+			if sess.Metadata != nil {
+				alias, _ = sess.Metadata["alias"].(string)
+			}
+			item := map[string]any{
 				"instanceId":   sess.ID,
 				"targetName":   sess.TargetName,
 				"sourcePath":   sess.SourcePath,
@@ -241,7 +255,11 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args map[string]
 				"pid":          sess.PID,
 				"packId":       sess.PackID,
 				"packPath":     sess.PackPath,
-			})
+			}
+			if alias != "" {
+				item["alias"] = alias
+			}
+			list = append(list, item)
 		}
 		return map[string]any{"targets": list}, "center", nil
 
@@ -279,48 +297,63 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args map[string]
 		return out, decision.Name, nil
 
 	case "ida_close_target":
-		if instanceID == "" {
-			return nil, "", fmt.Errorf("instanceId is required")
+		if instanceRef == "" {
+			return nil, "", fmt.Errorf("instanceId or target is required")
 		}
-		err := s.Sessions.Close(instanceID)
+		closeID := instanceRef
+		if _, ok := s.Sessions.Get(closeID); !ok {
+			if resolved, rerr := s.Sessions.ResolveReadyID(instanceRef); rerr == nil {
+				closeID = resolved
+			}
+		}
+		err := s.Sessions.Close(closeID)
 		if err == nil {
 			s.ToolsChanged()
 		}
-		return map[string]any{"ok": err == nil, "instanceId": instanceID}, instanceID, err
+		return map[string]any{"ok": err == nil, "instanceId": closeID}, closeID, err
 
 	case "ida_attach_pack":
 		path, _ := args["path"].(string)
-		p, err := s.Sessions.AttachPack(instanceID, path)
+		resolvedID, err := s.Sessions.ResolveReadyID(instanceRef)
 		if err != nil {
-			return nil, instanceID, err
+			return nil, instanceRef, err
+		}
+		p, err := s.Sessions.AttachPack(resolvedID, path)
+		if err != nil {
+			return nil, resolvedID, err
 		}
 		s.ToolsChanged()
-		return map[string]any{"ok": true, "packId": p.ID, "packPath": p.Path, "instanceId": instanceID}, instanceID, nil
+		return map[string]any{"ok": true, "packId": p.ID, "packPath": p.Path, "instanceId": resolvedID}, resolvedID, nil
 
 	case "ida_detach_pack":
-		err := s.Sessions.DetachPack(instanceID)
+		resolvedID, err := s.Sessions.ResolveReadyID(instanceRef)
+		if err != nil {
+			return nil, instanceRef, err
+		}
+		err = s.Sessions.DetachPack(resolvedID)
 		if err == nil {
 			s.ToolsChanged()
 		}
-		return map[string]any{"ok": err == nil, "instanceId": instanceID}, instanceID, err
+		return map[string]any{"ok": err == nil, "instanceId": resolvedID}, resolvedID, err
 	}
 
-	if _, ok := workerToolMap()[name]; !ok {
-		return s.runPackTool(ctx, instanceID, name, args)
+	workerTool, isWorker := workerToolMap()[name]
+	if !isWorker {
+		return s.runPackTool(ctx, instanceRef, name, args)
 	}
 
-	workerTool := workerToolMap()[name]
-	targetLabel := instanceID
-	for _, sess := range s.Sessions.Sessions() {
-		if instanceID == "" || sess.ID == instanceID {
-			targetLabel = sess.TargetName
-			break
-		}
+	resolvedID, err := s.Sessions.ResolveReadyID(instanceRef)
+	if err != nil {
+		return nil, instanceRef, err
+	}
+	targetLabel := resolvedID
+	if sess, ok := s.Sessions.Get(resolvedID); ok && sess.TargetName != "" {
+		targetLabel = sess.TargetName
 	}
 
-	cctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	cctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	res, err := s.Sessions.CallTool(cctx, instanceID, workerTool, args)
+	res, err := s.Sessions.CallTool(cctx, resolvedID, workerTool, args)
 	return res, targetLabel, err
 }
 

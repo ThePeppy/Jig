@@ -16,8 +16,38 @@ const fileName = "pack.json"
 
 var toolNameRe = regexp.MustCompile(`^ida_[a-z0-9_]+$`)
 
-// KindFieldsFromCalls joins codec rows with Hex-Rays call sites.
-const KindFieldsFromCalls = "fields_from_calls"
+// Supported pack tool kinds. All kinds are general-purpose reverse-engineering
+// workflows parameterized by pack.json rather than hardcoded per project.
+const (
+	KindFieldsFromCalls = "fields_from_calls"
+	KindPacketDossier   = "packet_dossier"
+	KindErrorTable      = "error_table"
+	KindC2SSenders      = "c2s_senders"
+	KindStringLookup    = "string_lookup"
+)
+
+// AddrRange describes an inclusive-start, exclusive-end virtual address range.
+type AddrRange struct {
+	Start uint64
+	End   uint64
+}
+
+// Config is kind-specific. Unknown keys are ignored.
+type Config struct {
+	Catalog             []string          // absolute packet catalog TSV paths
+	Codec               []string          // absolute packet codec TSV paths
+	Readers             map[string]string // canonical 0xea → reader name
+	Depth               int               // codec depth to keep; default 0
+	Strings             string            // absolute external string table TSV (id\ttext)
+	PutHeaderVA         string            // canonical 0xea of C2S packet header writer
+	DynamicRegisterVAs  []string          // canonical 0xea list of dynamic handler registrars
+	GlobalErrorFuncs    []string          // canonical 0xea list of shared error dispatchers
+	StringLookupFuncs   []string          // optional canonical 0xea list of string table getter functions
+	StackPrefixLen      int               // uninitialized stack header prefix length (e.g. 13)
+	StackPrefixWrappers []string          // canonical 0xea list of known stack-prefix wrappers
+	StackPrefixRanges   []AddrRange       // VA ranges (e.g. virtualized .text1) that emit stack prefixes
+	RefTarget           string            // optional reference session alias (e.g. "df_game_r")
+}
 
 // Pack is one project's extra MCP tools.
 type Pack struct {
@@ -36,13 +66,6 @@ type Tool struct {
 	Config      Config
 }
 
-// Config is kind-specific. Unknown keys are ignored.
-type Config struct {
-	Codec   []string          // absolute TSV paths
-	Readers map[string]string // canonical 0xea → reader name
-	Depth   int               // codec depth to keep; default 0
-}
-
 type fileShape struct {
 	ID    string `json:"id"`
 	Name  string `json:"name"`
@@ -54,10 +77,25 @@ type fileShape struct {
 	} `json:"tools"`
 }
 
-type fieldsConfigShape struct {
-	Codec   any               `json:"codec"`
-	Readers map[string]string `json:"readers"`
-	Depth   *int              `json:"depth"`
+type rangeShape struct {
+	Start string `json:"start"`
+	End   string `json:"end"`
+}
+
+type toolConfigShape struct {
+	Catalog             any               `json:"catalog"`
+	Codec               any               `json:"codec"`
+	Readers             map[string]string `json:"readers"`
+	Depth               *int              `json:"depth"`
+	Strings             string            `json:"strings"`
+	PutHeaderVA         string            `json:"putHeaderVa"`
+	DynamicRegisterVAs  any               `json:"dynamicRegisterVas"`
+	GlobalErrorFuncs    any               `json:"globalErrorFuncs"`
+	StringLookupFuncs   any               `json:"stringLookupFuncs"`
+	StackPrefixLen      *int              `json:"stackPrefixLen"`
+	StackPrefixWrappers any               `json:"stackPrefixWrappers"`
+	StackPrefixRanges   []rangeShape      `json:"stackPrefixRanges"`
+	RefTarget           string            `json:"refTarget"`
 }
 
 // Load reads path. A directory means path/pack.json.
@@ -125,10 +163,10 @@ func Load(path string) (*Pack, error) {
 		if kind == "" {
 			return nil, fmt.Errorf("%s 缺少 kind", name)
 		}
-		if kind != KindFieldsFromCalls {
+		if !isSupportedKind(kind) {
 			return nil, fmt.Errorf("%s 不支持 kind %s", name, kind)
 		}
-		cfg, err := parseFieldsConfig(dir, t.Config)
+		cfg, err := parseToolConfig(dir, t.Config)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", name, err)
 		}
@@ -146,21 +184,40 @@ func Load(path string) (*Pack, error) {
 	return p, nil
 }
 
-func parseFieldsConfig(dir string, raw json.RawMessage) (Config, error) {
+func isSupportedKind(kind string) bool {
+	switch kind {
+	case KindFieldsFromCalls, KindPacketDossier, KindErrorTable, KindC2SSenders, KindStringLookup:
+		return true
+	default:
+		return false
+	}
+}
+
+func resolvePath(dir, raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if !filepath.IsAbs(s) {
+		s = filepath.Join(dir, s)
+	}
+	return filepath.Clean(s)
+}
+
+func parseToolConfig(dir string, raw json.RawMessage) (Config, error) {
 	cfg := Config{Depth: 0, Readers: map[string]string{}}
 	if len(raw) == 0 {
 		return cfg, nil
 	}
-	var shape fieldsConfigShape
+	var shape toolConfigShape
 	if err := json.Unmarshal(raw, &shape); err != nil {
 		return Config{}, fmt.Errorf("config 不是对象")
 	}
+	for _, rel := range stringList(shape.Catalog) {
+		cfg.Catalog = append(cfg.Catalog, resolvePath(dir, rel))
+	}
 	for _, rel := range stringList(shape.Codec) {
-		abs := rel
-		if !filepath.IsAbs(rel) {
-			abs = filepath.Join(dir, rel)
-		}
-		cfg.Codec = append(cfg.Codec, filepath.Clean(abs))
+		cfg.Codec = append(cfg.Codec, resolvePath(dir, rel))
 	}
 	for ea, reader := range shape.Readers {
 		canon, err := CanonicalEA(ea)
@@ -179,6 +236,60 @@ func parseFieldsConfig(dir string, raw json.RawMessage) (Config, error) {
 		}
 		cfg.Depth = *shape.Depth
 	}
+	cfg.Strings = resolvePath(dir, shape.Strings)
+	if strings.TrimSpace(shape.PutHeaderVA) != "" {
+		canon, err := CanonicalEA(shape.PutHeaderVA)
+		if err != nil {
+			return Config{}, fmt.Errorf("putHeaderVa 地址无效: %s", shape.PutHeaderVA)
+		}
+		cfg.PutHeaderVA = canon
+	}
+	for _, ea := range stringList(shape.DynamicRegisterVAs) {
+		canon, err := CanonicalEA(ea)
+		if err != nil {
+			return Config{}, fmt.Errorf("dynamicRegisterVas 地址无效: %s", ea)
+		}
+		cfg.DynamicRegisterVAs = append(cfg.DynamicRegisterVAs, canon)
+	}
+	for _, ea := range stringList(shape.GlobalErrorFuncs) {
+		canon, err := CanonicalEA(ea)
+		if err != nil {
+			return Config{}, fmt.Errorf("globalErrorFuncs 地址无效: %s", ea)
+		}
+		cfg.GlobalErrorFuncs = append(cfg.GlobalErrorFuncs, canon)
+	}
+	for _, ea := range stringList(shape.StringLookupFuncs) {
+		canon, err := CanonicalEA(ea)
+		if err != nil {
+			return Config{}, fmt.Errorf("stringLookupFuncs 地址无效: %s", ea)
+		}
+		cfg.StringLookupFuncs = append(cfg.StringLookupFuncs, canon)
+	}
+	if shape.StackPrefixLen != nil {
+		if *shape.StackPrefixLen < 0 {
+			return Config{}, fmt.Errorf("stackPrefixLen 不能为负")
+		}
+		cfg.StackPrefixLen = *shape.StackPrefixLen
+	}
+	for _, ea := range stringList(shape.StackPrefixWrappers) {
+		canon, err := CanonicalEA(ea)
+		if err != nil {
+			return Config{}, fmt.Errorf("stackPrefixWrappers 地址无效: %s", ea)
+		}
+		cfg.StackPrefixWrappers = append(cfg.StackPrefixWrappers, canon)
+	}
+	for _, rg := range shape.StackPrefixRanges {
+		s, err := ParseEA(rg.Start)
+		if err != nil {
+			return Config{}, fmt.Errorf("stackPrefixRanges.start 无效: %s", rg.Start)
+		}
+		e, err := ParseEA(rg.End)
+		if err != nil || e <= s {
+			return Config{}, fmt.Errorf("stackPrefixRanges.end 无效: %s", rg.End)
+		}
+		cfg.StackPrefixRanges = append(cfg.StackPrefixRanges, AddrRange{Start: s, End: e})
+	}
+	cfg.RefTarget = strings.TrimSpace(shape.RefTarget)
 	return cfg, nil
 }
 
@@ -237,6 +348,7 @@ var reservedNames = map[string]struct{}{
 	"ida_list_functions":      {},
 	"ida_get_function":        {},
 	"ida_decompile":           {},
+	"ida_decompile_batch":     {},
 	"ida_disassemble":         {},
 	"ida_xrefs":               {},
 	"ida_callees":             {},
@@ -245,6 +357,11 @@ var reservedNames = map[string]struct{}{
 	"ida_list_strings":        {},
 	"ida_list_imports":        {},
 	"ida_get_bytes":           {},
+	"ida_read_string":         {},
+	"ida_read_table":          {},
+	"ida_get_type":            {},
+	"ida_search_imm":          {},
+	"ida_search_bytes":        {},
 	"ida_search_text":         {},
 	"ida_rename":              {},
 	"ida_set_comment":         {},

@@ -148,3 +148,53 @@ func slicesContains(ss []string, want string) bool {
 	}
 	return false
 }
+
+func TestResolveReadyIDAliases(t *testing.T) {
+	m := NewManager()
+	s1 := &Session{
+		ID:         "f86ce939",
+		TargetName: "DNF.unpacked.exe",
+		PackID:     "dnf90",
+		State:      StateReady,
+		Metadata:   map[string]any{"alias": "dnf-unpacked"},
+	}
+	s2 := &Session{
+		ID:         "7bcf3fde",
+		TargetName: "df_game_r.i64",
+		State:      StateReady,
+		Metadata:   map[string]any{"alias": "df_game_r"},
+	}
+	m.Register(s1)
+	m.Register(s2)
+
+	// Empty ref fails with choices when multiple sessions are ready.
+	if _, err := m.ResolveReadyID(""); err == nil || !strings.Contains(err.Error(), "dnf90") {
+		t.Fatalf("expected ambiguity error with choices, got %v", err)
+	}
+	cases := map[string]string{
+		"f86ce939":         "f86ce939",
+		"dnf90":            "f86ce939",
+		"DNF90":            "f86ce939",
+		"DNF.unpacked.exe": "f86ce939",
+		"DNF.unpacked":     "f86ce939",
+		"dnf-unpacked":     "f86ce939",
+		"unpacked":         "f86ce939",
+		"df_game_r":        "7bcf3fde",
+		"df_game_r.i64":    "7bcf3fde",
+		"game_r":           "7bcf3fde",
+	}
+	for ref, want := range cases {
+		got, err := m.ResolveReadyID(ref)
+		if err != nil || got != want {
+			t.Fatalf("ResolveReadyID(%q) = (%q, %v), want %q", ref, got, err, want)
+		}
+	}
+	// Ambiguous substring ("d" matches both DNF and df_game_r).
+	if _, err := m.ResolveReadyID("d"); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("expected ambiguous error, got %v", err)
+	}
+	// Unknown target lists available choices.
+	if _, err := m.ResolveReadyID("nonexistent"); err == nil || !strings.Contains(err.Error(), "df_game_r.i64") {
+		t.Fatalf("expected not-found error with choices, got %v", err)
+	}
+}
