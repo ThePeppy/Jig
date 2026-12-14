@@ -20,12 +20,12 @@
 | `internal/product` | 名称 `Jig`，数据目录 `~/.jig`，路径缩写成 `~`。棱柱标在 `DrawMark`。 |
 | `internal/intake` | 路径能不能入库。无 UI，无磁盘。 |
 | `internal/catalog` | 内存库。`Path` 是 idalib 要打开的路径，`Source` 是用户选的文件，`Name` 永远是用户看到的文件名。 |
-| `internal/desk` | 窗口状态。只把库条目、`idaDir` 和关闭主窗口后是否留在程序坞写入 `~/.jig/state.json`。会话和记录不落盘。 |
+| `internal/desk` | 窗口状态。把库条目（含 `readOnly`）、`idaDir` 和关闭主窗口后是否留在程序坞写入 `~/.jig/state.json`；配置 worker stderr 日志目录 `~/.jig/logs` 与惰性 trace 归档目录 `~/.jig/traces`。 |
 | `internal/idalib` | 探测安装目录和 `libidalib` 是否存在。不加载。 |
-| `internal/session` | worker 生命周期 + TCP hub `127.0.0.1:9399`。 |
-| `internal/mcp` | MCP HTTP `127.0.0.1:9401`，`/mcp` 与 `/health`。POST JSON-RPC；GET SSE 推 `notifications/tools/list_changed`；DELETE 结束客户端会话。`tools.go` 是核心清单唯一来源。 |
+| `internal/session` | worker 生命周期、启动前 `.id0` 锁与崩溃残留探测/备份（`dbstate.go`）、协作式取消帧（`cancel`）与 TCP hub `127.0.0.1:9399`。 |
+| `internal/mcp` | MCP HTTP `127.0.0.1:9401`，`/mcp` 与 `/health`（校验 loopback `Host` 并拒绝带浏览器 `Origin` 的跨站请求）。POST JSON-RPC；GET SSE 推 `notifications/tools/list_changed` 与崩溃 `notifications/message`；DELETE 结束客户端会话。`tools.go` 是核心清单唯一来源（含 `title`/`annotations` 与黄金快照单测）。 |
 | `internal/pack` | 读 `pack.json`。不谈 IDA、不谈窗口、不谈 worker。相对路径相对 pack.json 所在目录。 |
-| `internal/trace` | 内存环形记录，默认 200 条，新的在前。带入参和结果（各截到 64KiB），ID 清空后不复用。 |
+| `internal/trace` | 内存环形记录，默认 200 条，新的在前，并支持首次调用后惰性追加 schema-1 JSONL 到磁盘。记录 `callId`/`source`/`meta`（原生解析 Antigravity `antigravity.google/artifacts_dir`）及截断到 64KiB 的入参和结果，ID 清空后不复用。 |
 | `internal/ui/theme` | 颜色和度量。改表面先改这里。 |
 | `internal/ui/chrome` | 侧栏、标题条、按键、状态点/胶囊、卡片、事实表、空态卡、故障卡。页面复用，不另画一套。 |
 | `internal/ui/{library,trace,settings}` | 三个标签页。打开的 worker 画在数据库页，不另开会话页。 |
@@ -54,15 +54,15 @@
 
 Worker 查找：`JIG_IDALIB_WORKER` 优先。安装后的应用用 `Contents/Resources/jig-idalib`（`mygo.json` 的 `resources` 打进包，签名跟着应用走）。否则从可执行文件目录和 cwd 各自起，含自身最多 5 层找 `native/idalib-worker/jig-idalib`，再在这两处旁边找 `jig-idalib`。启动参数：`--center-host` `--center-port` `--path` `--instance-id` `--ida-dir`。`IDADIR` 设为解析后的安装目录（`.app` 落到 `Contents/MacOS`）。
 
-帧：4 字节大端长度 + JSON，上限 64MiB。类型：`hello`、`tool_call`、`tool_result`、`shutdown`。worker 先打开数据库再连 hub，`hello` 带 `target.get_metadata`（含 `fileType`、`processor`、`bitness`、`imageBase`，数据库页的「数据库信息」卡读这些）。`shutdown` 或连接断开后必须 `save_database(..., DBFL_KILL)` 把摊开的 `.id0/.id1/.id2/.nam/.til` 收回 `.i64` 再退出。不要 `Kill`：SIGKILL 会把库留在摊开状态。
+帧：4 字节大端长度 + JSON，上限 64MiB。类型：`hello`、`tool_call`、`cancel`、`tool_result`、`shutdown`。worker 启动即忽略 `SIGPIPE` 并对 socket 设 `SO_NOSIGPIPE`，独立读线程接收 `cancel`/`shutdown` 并调用线程安全的 `set_cancelled()`（全部 IDA 操作仍在主线程执行）；先打开数据库再连 hub，`hello` 带 `target.get_metadata`（含 `fileType`、`processor`、`bitness`、`imageBase`、`readOnly`）。启动前 `PrepareDatabaseForOpen` 探测 `.id0` 非阻塞 `flock` 与 B-tree 偏移 18 的 `isTreeOpen` 脏字节：外部占用直接拒绝，存在 `.i64` 基线的脏残留先备份到 `<idb>.crash-*` 再还原。写操作（`rename`/`set_comment`/`set_type`/`define_type`/`create=true`）后调 `flush_buffers()`。`shutdown` 或连接断开后可写会话必须 `save_database(..., DBFL_KILL)` 收回 `.i64` 再退出；只读会话（`--read-only`）直接丢弃改动且不覆写 `.i64`。不要 `Kill`：SIGKILL 会把库留在摊开状态。
 
 MCP 名到 worker 名：
 
-- 中心自己处理：`ida_list_targets`、`ida_open`、`ida_close_target`、`ida_attach_pack`、`ida_detach_pack`。`ida_open` 必须先过 `intake.Accept`。`ida_open` 可带 `pack`。
+- 中心自己处理：`ida_list_targets`、`ida_open`（支持 `pack`、`readOnly`、`loadOptions`）、`ida_close_target`（UI 打开的受保护会话需 `force=true`）、`ida_attach_pack`、`ida_detach_pack`。`ida_open` 必须先过 `intake.Accept`。
 - `ida_ping_target` → `target.ping`
 - `ida_get_metadata` → `target.get_metadata`
 - `ida_save_target` → `session.save`；另有 `session.start_auto_analysis` / `session.stop_auto_analysis` / `session.close`
-- `ida_list_functions` 等 → `analysis.*`（`list_functions` `get_function` `decompile` `decompile_batch` `disassemble` `xrefs` `calls` `callees` `lvars` `list_strings` `list_imports` `get_bytes` `read_string` `read_table` `get_type` `search_imm` `search_bytes` `search_text` `rename` `set_comment`）
+- `ida_list_functions` 等 → `analysis.*`（`list_functions` `get_function` `decompile` `decompile_batch` `disassemble` `xrefs` `xrefs_batch` `callgraph` `calls` `callees` `lvars` `list_strings` `list_imports` `get_bytes` `read_string` `read_table` `get_type` `set_type` `define_type` `search_imm` `search_bytes` `search_text` `rename` `set_comment`）
 
 对外清单是 `toolDefinitionsFor`。地址类工具的入参是 `address`，`query` 仍是别名；会话目标支持 `instanceId` 或可读别名 `target`（按 session ID → `packId`/`targetName`/去扩展名/metadata `alias` → 唯一子串解析）；传入未声明的未知参数会被 MCP 层立即拒绝并返回合法参数清单。`create` 默认 false，不在地址上发明函数。`ida_decompile` 默认等 Hex-Rays（不再 `DECOMP_NO_WAIT`）、默认不附带 `lvars`（按需传 `includeLvars=true`），支持 `startLine`/`endLine`/`maxLines`/`grep` 分片过滤；`ida_disassemble` 对函数内部地址或传 `before`/`after` 时自动切换窗口模式且默认输出紧凑文本（`compact=true`）；`ida_list_strings` 按库缓存并支持 `regex`/`withXrefs`。`ida_rename` 的 `kind=lvar` 需要 `oldName`。worker 调用超时 90s。同一 `OpenPath` 已有会话则复用。
 

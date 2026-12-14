@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -31,9 +32,10 @@ type Server struct {
 	ln  net.Listener
 	srv *http.Server
 
-	mu   sync.Mutex
-	subs map[chan []byte]struct{}
-	seq  atomic.Uint64
+	mu      sync.Mutex
+	subs    map[chan []byte]struct{}
+	seq     atomic.Uint64
+	callSeq atomic.Uint64
 }
 
 type rpcRequest struct {
@@ -83,7 +85,39 @@ func (s *Server) Close() error {
 	return nil
 }
 
+func isLoopbackHost(hostHeader string) bool {
+	if hostHeader == "" {
+		return true
+	}
+	host := hostHeader
+	if h, _, err := net.SplitHostPort(hostHeader); err == nil {
+		host = h
+	} else if strings.HasPrefix(hostHeader, "[") && strings.HasSuffix(hostHeader, "]") {
+		host = strings.TrimSuffix(strings.TrimPrefix(hostHeader, "["), "]")
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func (s *Server) rejectUntrustedRequest(w http.ResponseWriter, r *http.Request) bool {
+	if !isLoopbackHost(r.Host) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "non-loopback Host header rejected"})
+		return true
+	}
+	if r.Header.Get("Origin") != "" {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "browser cross-origin requests are rejected"})
+		return true
+	}
+	return false
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if s.rejectUntrustedRequest(w, r) {
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status": "ok",
 		"mcp":    s.URL(),
@@ -91,6 +125,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
+	if s.rejectUntrustedRequest(w, r) {
+		return
+	}
 	switch r.Method {
 	case http.MethodGet:
 		s.handleSSE(w, r)
@@ -129,14 +166,15 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, rpcResult(req.ID, map[string]any{
 			"protocolVersion": proto,
 			"capabilities": map[string]any{
-				"tools": map[string]any{"listChanged": true},
+				"tools":   map[string]any{"listChanged": true},
+				"logging": map[string]any{},
 			},
 			"serverInfo": map[string]any{
 				"name":    "jig",
 				"title":   "Jig",
-				"version": "0.3.0",
+				"version": "0.4.0",
 			},
-			"instructions": "Address tools accept address or query. Pass instanceId or target (readable alias: packId, binary stem, or session id) when more than one session is ready. Unknown argument keys are rejected immediately. ida_decompile omits lvars by default (pass includeLvars=true) and supports startLine/endLine/maxLines/grep. ida_disassemble auto-switches to window mode for mid-function addresses. Pack tools appear on tools/list after attach and honor notifications/tools/list_changed.",
+			"instructions": "Address tools accept address or query. Pass instanceId or target (readable alias: packId, binary stem, or session id) when more than one session is ready. Unknown argument keys are rejected immediately. Read-only sessions block mutating tools and create=true. Use ida_set_type/ida_define_type for C types, ida_callgraph for multi-hop callers/callees, and ida_xrefs_batch for batch xrefs. Pack tools appear on tools/list after attach and honor notifications/tools/list_changed.",
 		}))
 	case "ping":
 		writeJSON(w, http.StatusOK, rpcResult(req.ID, map[string]any{}))
@@ -160,12 +198,64 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func extractCallMeta(params map[string]any) (source string, meta map[string]string) {
+	raw, _ := params["_meta"].(map[string]any)
+	if len(raw) == 0 {
+		return "mcp", nil
+	}
+	meta = map[string]string{}
+	if dir, ok := raw["antigravity.google/artifacts_dir"].(string); ok && dir != "" {
+		meta["artifactsDir"] = dir
+		meta["transcriptPath"] = filepath.Join(dir, ".system_generated", "logs", "transcript_full.jsonl")
+		convID := filepath.Base(filepath.Clean(dir))
+		if len(convID) > 8 {
+			convID = convID[:8]
+		}
+		if convID != "" && convID != "." {
+			source = "antigravity:" + convID
+		} else {
+			source = "antigravity"
+		}
+	}
+	if id, ok := raw["claudecode/toolUseId"].(string); ok && id != "" {
+		meta["toolUseId"] = id
+		if source == "" {
+			source = "claude"
+		}
+	}
+	if id, ok := raw["callId"].(string); ok && id != "" {
+		meta["callId"] = id
+		if source == "" {
+			source = "codex"
+		}
+	}
+	if id, ok := raw["ai.opencode/sessionID"].(string); ok && id != "" {
+		meta["sessionId"] = id
+		if source == "" {
+			short := id
+			if len(short) > 8 {
+				short = short[:8]
+			}
+			source = "opencode:" + short
+		}
+	}
+	if source == "" {
+		source = "mcp"
+	}
+	if len(meta) == 0 {
+		meta = nil
+	}
+	return source, meta
+}
+
 func (s *Server) callTool(ctx context.Context, params map[string]any) map[string]any {
 	name, _ := params["name"].(string)
 	args, _ := params["arguments"].(map[string]any)
 	if args == nil {
 		args = map[string]any{}
 	}
+	source, meta := extractCallMeta(params)
+	callID := fmt.Sprintf("call-%d", s.callSeq.Add(1))
 
 	start := time.Now()
 	out, target, err := s.dispatchTool(ctx, name, args)
@@ -203,14 +293,17 @@ func (s *Server) callTool(ctx context.Context, params map[string]any) map[string
 			}
 		}
 		s.Traces.Append(trace.Entry{
+			CallID:    callID,
 			Timestamp: time.Now(),
 			Function:  name,
 			Target:    target,
+			Source:    source,
 			Duration:  dur,
 			Status:    status,
 			Summary:   summary,
 			Args:      argText,
 			Result:    trace.Clip(text),
+			Meta:      meta,
 		})
 		if s.OnChange != nil {
 			s.OnChange()
@@ -255,9 +348,17 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args map[string]
 				"pid":          sess.PID,
 				"packId":       sess.PackID,
 				"packPath":     sess.PackPath,
+				"readOnly":     sess.IsReadOnly(),
+				"protected":    sess.IsProtected(),
 			}
 			if alias != "" {
 				item["alias"] = alias
+			}
+			if sess.Recovery != "" && sess.Recovery != "none" {
+				item["recovery"] = sess.Recovery
+			}
+			if sess.LogPath != "" {
+				item["logPath"] = sess.LogPath
 			}
 			list = append(list, item)
 		}
@@ -269,11 +370,31 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args map[string]
 		if err != nil {
 			return nil, filepath.Base(rawPath), err
 		}
+		opts := session.LaunchOptions{}
+		if ro, ok := args["readOnly"].(bool); ok {
+			opts.ReadOnly = ro
+		}
+		if rawOpts, ok := args["loadOptions"].(map[string]any); ok && len(rawOpts) > 0 {
+			if err := validateArgsAgainstSchema("ida_open.loadOptions", map[string]any{
+				"properties": map[string]any{
+					"processor":  true,
+					"fileType":   true,
+					"imageBase":  true,
+					"entryPoint": true,
+				},
+			}, rawOpts); err != nil {
+				return nil, decision.Name, err
+			}
+			opts.Processor = stringArg(rawOpts, "processor")
+			opts.FileType = stringArg(rawOpts, "fileType")
+			opts.ImageBase = anyToAddrString(rawOpts["imageBase"])
+			opts.EntryPoint = anyToAddrString(rawOpts["entryPoint"])
+		}
 		idaDir := ""
 		if s.IdaDir != nil {
 			idaDir = s.IdaDir()
 		}
-		sess, err := s.Sessions.Launch(ctx, decision.Name, decision.Source, decision.OpenPath, idaDir)
+		sess, err := s.Sessions.LaunchWithOptions(ctx, decision.Name, decision.Source, decision.OpenPath, idaDir, opts)
 		if err != nil {
 			return nil, decision.Name, err
 		}
@@ -283,6 +404,14 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args map[string]
 			"databasePath": sess.DatabasePath,
 			"pid":          sess.PID,
 			"state":        sess.State,
+			"readOnly":     sess.IsReadOnly(),
+			"recovery":     sess.Recovery,
+		}
+		if sess.BackupDir != "" {
+			out["backupDir"] = sess.BackupDir
+		}
+		if sess.LogPath != "" {
+			out["logPath"] = sess.LogPath
 		}
 		if packPath, _ := args["pack"].(string); packPath != "" {
 			p, perr := s.Sessions.AttachPack(sess.ID, packPath)
@@ -305,6 +434,10 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args map[string]
 			if resolved, rerr := s.Sessions.ResolveReadyID(instanceRef); rerr == nil {
 				closeID = resolved
 			}
+		}
+		force, _ := args["force"].(bool)
+		if sess, ok := s.Sessions.Get(closeID); ok && sess.IsProtected() && !force {
+			return nil, sess.TargetName, fmt.Errorf("该会话由 Jig 界面打开，受保护；如需通过 MCP 关闭请传 force=true")
 		}
 		err := s.Sessions.Close(closeID)
 		if err == nil {
@@ -347,14 +480,44 @@ func (s *Server) dispatchTool(ctx context.Context, name string, args map[string]
 		return nil, instanceRef, err
 	}
 	targetLabel := resolvedID
-	if sess, ok := s.Sessions.Get(resolvedID); ok && sess.TargetName != "" {
-		targetLabel = sess.TargetName
+	if sess, ok := s.Sessions.Get(resolvedID); ok {
+		if sess.TargetName != "" {
+			targetLabel = sess.TargetName
+		}
+		if sess.IsReadOnly() && isMutatingCall(name, args) {
+			return nil, targetLabel, fmt.Errorf("该会话为只读模式，禁止写操作（%s）", name)
+		}
 	}
 
 	cctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	res, err := s.Sessions.CallTool(cctx, resolvedID, workerTool, args)
 	return res, targetLabel, err
+}
+
+func isMutatingCall(name string, args map[string]any) bool {
+	switch name {
+	case "ida_save_target", "ida_rename", "ida_set_comment", "ida_set_type", "ida_define_type":
+		return true
+	case "ida_get_function", "ida_decompile", "ida_decompile_batch":
+		create, _ := args["create"].(bool)
+		return create
+	}
+	return false
+}
+
+func anyToAddrString(v any) string {
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x)
+	case float64:
+		return fmt.Sprintf("0x%x", uint64(x))
+	case int:
+		return fmt.Sprintf("0x%x", uint64(x))
+	case int64:
+		return fmt.Sprintf("0x%x", uint64(x))
+	}
+	return ""
 }
 
 func rpcResult(id any, result any) map[string]any {

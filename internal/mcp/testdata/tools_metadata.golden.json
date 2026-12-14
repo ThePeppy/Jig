@@ -1,0 +1,1445 @@
+[
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "List active headless idalib sessions.",
+    "inputSchema": {
+      "properties": {},
+      "type": "object"
+    },
+    "name": "ida_list_targets",
+    "title": "List active IDA sessions"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Open a binary or IDA database in a headless idalib worker. Probes .id0 lock/crash state before launch.",
+    "inputSchema": {
+      "properties": {
+        "loadOptions": {
+          "description": "Optional IDA import switches for a newly spawned worker (raw binaries / firmware).",
+          "properties": {
+            "entryPoint": {
+              "description": "Optional entry point address for raw blobs.",
+              "type": "string"
+            },
+            "fileType": {
+              "description": "IDA loader/file type selector (passed to -T).",
+              "type": "string"
+            },
+            "imageBase": {
+              "description": "16-byte aligned image base address (hex or integer, e.g. \"0x08000000\").",
+              "type": "string"
+            },
+            "processor": {
+              "description": "IDA processor module name (e.g. metapc, arm, arm64).",
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "pack": {
+          "description": "Optional pack.json or its directory.",
+          "type": "string"
+        },
+        "path": {
+          "description": "File to open. Not rewritten to a sibling .i64.",
+          "type": "string"
+        },
+        "readOnly": {
+          "default": false,
+          "description": "Open in read-only mode (blocks rename, comments, type edits, save, and create=true).",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "name": "ida_open",
+    "title": "Open binary or IDB"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Close an active idalib session. UI-opened sessions require force=true.",
+    "inputSchema": {
+      "properties": {
+        "force": {
+          "default": false,
+          "description": "Force closing a protected session that was opened in the Jig UI.",
+          "type": "boolean"
+        },
+        "instanceId": {
+          "description": "idalib session id, alias, targetName, or packId (from ida_list_targets). Required when more than one session is ready.",
+          "type": "string"
+        },
+        "target": {
+          "description": "Human-readable alias for instanceId (e.g. packId, binary stem, or session id).",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "ida_close_target",
+    "title": "Close IDA session"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Save the IDA database for an active session.",
+    "inputSchema": {
+      "properties": {
+        "instanceId": {
+          "description": "idalib session id, alias, targetName, or packId (from ida_list_targets). Required when more than one session is ready.",
+          "type": "string"
+        },
+        "target": {
+          "description": "Human-readable alias for instanceId (e.g. packId, binary stem, or session id).",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "ida_save_target",
+    "title": "Save IDA database"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Ping one idalib worker.",
+    "inputSchema": {
+      "properties": {
+        "instanceId": {
+          "description": "idalib session id, alias, targetName, or packId (from ida_list_targets). Required when more than one session is ready.",
+          "type": "string"
+        },
+        "target": {
+          "description": "Human-readable alias for instanceId (e.g. packId, binary stem, or session id).",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "ida_ping_target",
+    "title": "Ping IDA worker"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Return binary and database metadata for a session.",
+    "inputSchema": {
+      "properties": {
+        "instanceId": {
+          "description": "idalib session id, alias, targetName, or packId (from ida_list_targets). Required when more than one session is ready.",
+          "type": "string"
+        },
+        "target": {
+          "description": "Human-readable alias for instanceId (e.g. packId, binary stem, or session id).",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "ida_get_metadata",
+    "title": "Get database metadata"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Enable background auto-analysis pumping.",
+    "inputSchema": {
+      "properties": {
+        "instanceId": {
+          "description": "idalib session id, alias, targetName, or packId (from ida_list_targets). Required when more than one session is ready.",
+          "type": "string"
+        },
+        "target": {
+          "description": "Human-readable alias for instanceId (e.g. packId, binary stem, or session id).",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "ida_start_auto_analysis",
+    "title": "Start auto-analysis"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Stop background auto-analysis pumping.",
+    "inputSchema": {
+      "properties": {
+        "instanceId": {
+          "description": "idalib session id, alias, targetName, or packId (from ida_list_targets). Required when more than one session is ready.",
+          "type": "string"
+        },
+        "target": {
+          "description": "Human-readable alias for instanceId (e.g. packId, binary stem, or session id).",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "ida_stop_auto_analysis",
+    "title": "Stop auto-analysis"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "List functions from an IDA database.",
+    "inputSchema": {
+      "properties": {
+        "count": {
+          "default": 100,
+          "description": "Page size, 1–1000.",
+          "type": "integer"
+        },
+        "filter": {
+          "description": "Case-insensitive substring.",
+          "type": "string"
+        },
+        "instanceId": {
+          "description": "idalib session id, alias, targetName, or packId (from ida_list_targets). Required when more than one session is ready.",
+          "type": "string"
+        },
+        "offset": {
+          "default": 0,
+          "description": "Page start.",
+          "type": "integer"
+        },
+        "target": {
+          "description": "Human-readable alias for instanceId (e.g. packId, binary stem, or session id).",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "ida_list_functions",
+    "title": "List functions"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Resolve one function by address or name.",
+    "inputSchema": {
+      "properties": {
+        "address": {
+          "description": "Address or name. 0xhex, sub_X, or a symbol. Alias: query.",
+          "type": "string"
+        },
+        "create": {
+          "default": false,
+          "description": "Create a function if none exists (blocked in readOnly mode).",
+          "type": "boolean"
+        },
+        "instanceId": {
+          "description": "idalib session id, alias, targetName, or packId (from ida_list_targets). Required when more than one session is ready.",
+          "type": "string"
+        },
+        "query": {
+          "description": "Address or name. 0xhex, sub_X, or a symbol. Alias: query.",
+          "type": "string"
+        },
+        "target": {
+          "description": "Human-readable alias for instanceId (e.g. packId, binary stem, or session id).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "address"
+      ],
+      "type": "object"
+    },
+    "name": "ida_get_function",
+    "title": "Get function info"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Decompile one function with Hex-Rays. Supports line slicing (startLine/endLine/maxLines), grep filtering, and optional lvars.",
+    "inputSchema": {
+      "properties": {
+        "address": {
+          "description": "Address or name. 0xhex, sub_X, or a symbol. Alias: query.",
+          "type": "string"
+        },
+        "create": {
+          "default": false,
+          "type": "boolean"
+        },
+        "endLine": {
+          "default": 0,
+          "description": "1-based last line to return (0 = to end).",
+          "type": "integer"
+        },
+        "grep": {
+          "description": "Case-insensitive line filter (returns matching lines with ±2 lines of context).",
+          "type": "string"
+        },
+        "includeLvars": {
+          "default": false,
+          "description": "Include Hex-Rays local variables array.",
+          "type": "boolean"
+        },
+        "instanceId": {
+          "description": "idalib session id, alias, targetName, or packId (from ida_list_targets). Required when more than one session is ready.",
+          "type": "string"
+        },
+        "maxLines": {
+          "default": 0,
+          "description": "Maximum lines to return (0 = unlimited).",
+          "type": "integer"
+        },
+        "query": {
+          "description": "Address or name. 0xhex, sub_X, or a symbol. Alias: query.",
+          "type": "string"
+        },
+        "startLine": {
+          "default": 1,
+          "description": "1-based first line to return.",
+          "type": "integer"
+        },
+        "target": {
+          "description": "Human-readable alias for instanceId (e.g. packId, binary stem, or session id).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "address"
+      ],
+      "type": "object"
+    },
+    "name": "ida_decompile",
+    "title": "Decompile function"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Decompile up to 8 functions in a single round-trip.",
+    "inputSchema": {
+      "properties": {
+        "addresses": {
+          "description": "Up to 8 function addresses or names.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "create": {
+          "default": false,
+          "type": "boolean"
+        },
+        "includeLvars": {
+          "default": false,
+          "type": "boolean"
+        },
+        "instanceId": {
+          "description": "idalib session id, alias, targetName, or packId (from ida_list_targets). Required when more than one session is ready.",
+          "type": "string"
+        },
+        "maxLinesPerFunc": {
+          "default": 250,
+          "type": "integer"
+        },
+        "target": {
+          "description": "Human-readable alias for instanceId (e.g. packId, binary stem, or session id).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "addresses"
+      ],
+      "type": "object"
+    },
+    "name": "ida_decompile_batch",
+    "title": "Batch decompile functions"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Return disassembly for a function or an instruction window around an address (auto-switches to window mode when address is mid-function or before/after is set).",
+    "inputSchema": {
+      "properties": {
+        "address": {
+          "description": "Address or name. 0xhex, sub_X, or a symbol. Alias: query.",
+          "type": "string"
+        },
+        "after": {
+          "default": 40,
+          "description": "Instructions from address onward in window mode.",
+          "type": "integer"
+        },
+        "before": {
+          "default": 8,
+          "description": "Instructions before address in window mode.",
+          "type": "integer"
+        },
+        "compact": {
+          "default": true,
+          "description": "Return compact multi-line text instead of structured per-line objects.",
+          "type": "boolean"
+        },
+        "instanceId": {
+          "description": "idalib session id, alias, targetName, or packId (from ida_list_targets). Required when more than one session is ready.",
+          "type": "string"
+        },
+        "maxLines": {
+          "default": 200,
+          "type": "integer"
+        },
+        "mode": {
+          "description": "Disassembly mode. Auto-selects window when address is not a function start or before/after is set.",
+          "enum": [
+            "function",
+            "window"
+          ],
+          "type": "string"
+        },
+        "query": {
+          "description": "Address or name. 0xhex, sub_X, or a symbol. Alias: query.",
+          "type": "string"
+        },
+        "target": {
+          "description": "Human-readable alias for instanceId (e.g. packId, binary stem, or session id).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "address"
+      ],
+      "type": "object"
+    },
+    "name": "ida_disassemble",
+    "title": "Disassemble instructions"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "List code and data cross-references to or from an address.",
+    "inputSchema": {
+      "properties": {
+        "address": {
+          "description": "Address or name. 0xhex, sub_X, or a symbol. Alias: query.",
+          "type": "string"
+        },
+        "direction": {
+          "default": "both",
+          "enum": [
+            "to",
+            "from",
+            "both"
+          ],
+          "type": "string"
+        },
+        "filterFunc": {
+          "description": "Case-insensitive substring filter on containing function name.",
+          "type": "string"
+        },
+        "instanceId": {
+          "description": "idalib session id, alias, targetName, or packId (from ida_list_targets). Required when more than one session is ready.",
+          "type": "string"
+        },
+        "kind": {
+          "default": "both",
+          "enum": [
+            "code",
+            "data",
+            "both"
+          ],
+          "type": "string"
+        },
+        "max": {
+          "default": 200,
+          "type": "integer"
+        },
+        "query": {
+          "description": "Address or name. 0xhex, sub_X, or a symbol. Alias: query.",
+          "type": "string"
+        },
+        "target": {
+          "description": "Human-readable alias for instanceId (e.g. packId, binary stem, or session id).",
+          "type": "string"
+        },
+        "uniqueByFunc": {
+          "default": false,
+          "description": "Deduplicate references by containing function.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "address"
+      ],
+      "type": "object"
+    },
+    "name": "ida_xrefs",
+    "title": "List cross-references"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "List cross-references for up to 16 addresses or symbols in a single round-trip.",
+    "inputSchema": {
+      "properties": {
+        "addresses": {
+          "description": "Up to 16 addresses or symbol names.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "direction": {
+          "default": "to",
+          "enum": [
+            "to",
+            "from",
+            "both"
+          ],
+          "type": "string"
+        },
+        "filterFunc": {
+          "description": "Case-insensitive substring filter on containing function name.",
+          "type": "string"
+        },
+        "instanceId": {
+          "description": "idalib session id, alias, targetName, or packId (from ida_list_targets). Required when more than one session is ready.",
+          "type": "string"
+        },
+        "kind": {
+          "default": "both",
+          "enum": [
+            "code",
+            "data",
+            "both"
+          ],
+          "type": "string"
+        },
+        "maxPerAddr": {
+          "default": 50,
+          "description": "Maximum references per address (1–200).",
+          "type": "integer"
+        },
+        "target": {
+          "description": "Human-readable alias for instanceId (e.g. packId, binary stem, or session id).",
+          "type": "string"
+        },
+        "uniqueByFunc": {
+          "default": true,
+          "description": "Deduplicate references by containing function.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "addresses"
+      ],
+      "type": "object"
+    },
+    "name": "ida_xrefs_batch",
+    "title": "Batch cross-references"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Traverse multi-hop callers and/or callees starting from a function (depth 1–4).",
+    "inputSchema": {
+      "properties": {
+        "address": {
+          "description": "Address or name. 0xhex, sub_X, or a symbol. Alias: query.",
+          "type": "string"
+        },
+        "depth": {
+          "default": 2,
+          "description": "Traversal hop depth (1–4).",
+          "type": "integer"
+        },
+        "direction": {
+          "default": "callers",
+          "enum": [
+            "callers",
+            "callees",
+            "both"
+          ],
+          "type": "string"
+        },
+        "filterFunc": {
+          "description": "Optional case-insensitive substring filter on discovered neighbor function names.",
+          "type": "string"
+        },
+        "instanceId": {
+          "description": "idalib session id, alias, targetName, or packId (from ida_list_targets). Required when more than one session is ready.",
+          "type": "string"
+        },
+        "maxEdges": {
+          "default": 120,
+          "description": "Maximum call edges to return (1–400).",
+          "type": "integer"
+        },
+        "maxNodes": {
+          "default": 60,
+          "description": "Maximum distinct functions to return (1–200).",
+          "type": "integer"
+        },
+        "query": {
+          "description": "Address or name. 0xhex, sub_X, or a symbol. Alias: query.",
+          "type": "string"
+        },
+        "target": {
+          "description": "Human-readable alias for instanceId (e.g. packId, binary stem, or session id).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "address"
+      ],
+      "type": "object"
+    },
+    "name": "ida_callgraph",
+    "title": "Traverse call graph"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Distinct call targets inside one function body.",
+    "inputSchema": {
+      "properties": {
+        "address": {
+          "description": "Address or name. 0xhex, sub_X, or a symbol. Alias: query.",
+          "type": "string"
+        },
+        "instanceId": {
+          "description": "idalib session id, alias, targetName, or packId (from ida_list_targets). Required when more than one session is ready.",
+          "type": "string"
+        },
+        "max": {
+          "default": 200,
+          "type": "integer"
+        },
+        "query": {
+          "description": "Address or name. 0xhex, sub_X, or a symbol. Alias: query.",
+          "type": "string"
+        },
+        "target": {
+          "description": "Human-readable alias for instanceId (e.g. packId, binary stem, or session id).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "address"
+      ],
+      "type": "object"
+    },
+    "name": "ida_callees",
+    "title": "List direct callees"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Hex-Rays call sites in one function, with assigned lvar or out-pointer arg when present.",
+    "inputSchema": {
+      "properties": {
+        "address": {
+          "description": "Address or name. 0xhex, sub_X, or a symbol. Alias: query.",
+          "type": "string"
+        },
+        "instanceId": {
+          "description": "idalib session id, alias, targetName, or packId (from ida_list_targets). Required when more than one session is ready.",
+          "type": "string"
+        },
+        "max": {
+          "default": 200,
+          "type": "integer"
+        },
+        "query": {
+          "description": "Address or name. 0xhex, sub_X, or a symbol. Alias: query.",
+          "type": "string"
+        },
+        "target": {
+          "description": "Human-readable alias for instanceId (e.g. packId, binary stem, or session id).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "address"
+      ],
+      "type": "object"
+    },
+    "name": "ida_calls",
+    "title": "List Hex-Rays call sites"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Hex-Rays local variables for one function.",
+    "inputSchema": {
+      "properties": {
+        "address": {
+          "description": "Address or name. 0xhex, sub_X, or a symbol. Alias: query.",
+          "type": "string"
+        },
+        "instanceId": {
+          "description": "idalib session id, alias, targetName, or packId (from ida_list_targets). Required when more than one session is ready.",
+          "type": "string"
+        },
+        "query": {
+          "description": "Address or name. 0xhex, sub_X, or a symbol. Alias: query.",
+          "type": "string"
+        },
+        "target": {
+          "description": "Human-readable alias for instanceId (e.g. packId, binary stem, or session id).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "address"
+      ],
+      "type": "object"
+    },
+    "name": "ida_lvars",
+    "title": "List Hex-Rays local variables"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "List cached strings from an IDA database, with optional regex and data xrefs.",
+    "inputSchema": {
+      "properties": {
+        "count": {
+          "default": 100,
+          "description": "Page size, 1–1000.",
+          "type": "integer"
+        },
+        "filter": {
+          "description": "Case-insensitive substring.",
+          "type": "string"
+        },
+        "instanceId": {
+          "description": "idalib session id, alias, targetName, or packId (from ida_list_targets). Required when more than one session is ready.",
+          "type": "string"
+        },
+        "offset": {
+          "default": 0,
+          "description": "Page start.",
+          "type": "integer"
+        },
+        "regex": {
+          "default": false,
+          "description": "Treat filter as a regular expression.",
+          "type": "boolean"
+        },
+        "target": {
+          "description": "Human-readable alias for instanceId (e.g. packId, binary stem, or session id).",
+          "type": "string"
+        },
+        "withXrefs": {
+          "default": false,
+          "description": "Include up to 8 data xrefs per returned string.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "name": "ida_list_strings",
+    "title": "List strings"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "List imports from an IDA database.",
+    "inputSchema": {
+      "properties": {
+        "count": {
+          "default": 100,
+          "description": "Page size, 1–1000.",
+          "type": "integer"
+        },
+        "filter": {
+          "description": "Case-insensitive substring.",
+          "type": "string"
+        },
+        "instanceId": {
+          "description": "idalib session id, alias, targetName, or packId (from ida_list_targets). Required when more than one session is ready.",
+          "type": "string"
+        },
+        "offset": {
+          "default": 0,
+          "description": "Page start.",
+          "type": "integer"
+        },
+        "target": {
+          "description": "Human-readable alias for instanceId (e.g. packId, binary stem, or session id).",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "ida_list_imports",
+    "title": "List imports"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Read raw bytes from an IDA database.",
+    "inputSchema": {
+      "properties": {
+        "address": {
+          "description": "Address or name. 0xhex, sub_X, or a symbol. Alias: query.",
+          "type": "string"
+        },
+        "instanceId": {
+          "description": "idalib session id, alias, targetName, or packId (from ida_list_targets). Required when more than one session is ready.",
+          "type": "string"
+        },
+        "query": {
+          "description": "Address or name. 0xhex, sub_X, or a symbol. Alias: query.",
+          "type": "string"
+        },
+        "size": {
+          "default": 16,
+          "type": "integer"
+        },
+        "target": {
+          "description": "Human-readable alias for instanceId (e.g. packId, binary stem, or session id).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "address"
+      ],
+      "type": "object"
+    },
+    "name": "ida_get_bytes",
+    "title": "Read raw bytes"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Read a NUL-terminated ASCII, UTF-8, or UTF-16LE string at an address.",
+    "inputSchema": {
+      "properties": {
+        "address": {
+          "description": "Address or name. 0xhex, sub_X, or a symbol. Alias: query.",
+          "type": "string"
+        },
+        "encoding": {
+          "default": "auto",
+          "enum": [
+            "auto",
+            "ascii",
+            "utf8",
+            "utf16"
+          ],
+          "type": "string"
+        },
+        "instanceId": {
+          "description": "idalib session id, alias, targetName, or packId (from ida_list_targets). Required when more than one session is ready.",
+          "type": "string"
+        },
+        "maxLen": {
+          "default": 512,
+          "description": "Maximum code units to read (1–8192).",
+          "type": "integer"
+        },
+        "query": {
+          "description": "Address or name. 0xhex, sub_X, or a symbol. Alias: query.",
+          "type": "string"
+        },
+        "target": {
+          "description": "Human-readable alias for instanceId (e.g. packId, binary stem, or session id).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "address"
+      ],
+      "type": "object"
+    },
+    "name": "ida_read_string",
+    "title": "Read string at address"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Read a contiguous table of integers or pointers (e.g. vtable, jump table, handler table) with optional symbol resolution.",
+    "inputSchema": {
+      "properties": {
+        "address": {
+          "description": "Address or name. 0xhex, sub_X, or a symbol. Alias: query.",
+          "type": "string"
+        },
+        "count": {
+          "default": 32,
+          "description": "Number of entries (1–2000).",
+          "type": "integer"
+        },
+        "entrySize": {
+          "description": "Bytes per entry: 1, 2, 4, or 8 (defaults to binary pointer width).",
+          "type": "integer"
+        },
+        "instanceId": {
+          "description": "idalib session id, alias, targetName, or packId (from ida_list_targets). Required when more than one session is ready.",
+          "type": "string"
+        },
+        "query": {
+          "description": "Address or name. 0xhex, sub_X, or a symbol. Alias: query.",
+          "type": "string"
+        },
+        "resolveNames": {
+          "default": true,
+          "description": "Resolve symbol names for pointer-sized entries.",
+          "type": "boolean"
+        },
+        "target": {
+          "description": "Human-readable alias for instanceId (e.g. packId, binary stem, or session id).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "address"
+      ],
+      "type": "object"
+    },
+    "name": "ida_read_table",
+    "title": "Read pointer/integer table"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Inspect a local struct/union/enum layout by name, or list/search local types when name is omitted.",
+    "inputSchema": {
+      "properties": {
+        "count": {
+          "default": 100,
+          "description": "Page size, 1–1000.",
+          "type": "integer"
+        },
+        "filter": {
+          "description": "Case-insensitive substring.",
+          "type": "string"
+        },
+        "instanceId": {
+          "description": "idalib session id, alias, targetName, or packId (from ida_list_targets). Required when more than one session is ready.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Exact local type name to inspect.",
+          "type": "string"
+        },
+        "offset": {
+          "default": 0,
+          "description": "Page start.",
+          "type": "integer"
+        },
+        "target": {
+          "description": "Human-readable alias for instanceId (e.g. packId, binary stem, or session id).",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "ida_get_type",
+    "title": "Inspect local types"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Apply a C prototype or type declaration to a function, data address, or Hex-Rays local variable.",
+    "inputSchema": {
+      "properties": {
+        "address": {
+          "description": "Address or name. 0xhex, sub_X, or a symbol. Alias: query.",
+          "type": "string"
+        },
+        "decl": {
+          "description": "C declaration or type (e.g. \"int __thiscall fn(MyStruct *this, int a2)\" or \"MyStruct *\").",
+          "type": "string"
+        },
+        "instanceId": {
+          "description": "idalib session id, alias, targetName, or packId (from ida_list_targets). Required when more than one session is ready.",
+          "type": "string"
+        },
+        "kind": {
+          "default": "auto",
+          "enum": [
+            "auto",
+            "function",
+            "data",
+            "lvar"
+          ],
+          "type": "string"
+        },
+        "lvarName": {
+          "description": "Hex-Rays local variable name (required when kind is lvar).",
+          "type": "string"
+        },
+        "query": {
+          "description": "Address or name. 0xhex, sub_X, or a symbol. Alias: query.",
+          "type": "string"
+        },
+        "target": {
+          "description": "Human-readable alias for instanceId (e.g. packId, binary stem, or session id).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "address",
+        "decl"
+      ],
+      "type": "object"
+    },
+    "name": "ida_set_type",
+    "title": "Apply C type declaration"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Parse and store C struct, union, enum, or typedef declarations into the database Local Types.",
+    "inputSchema": {
+      "properties": {
+        "decl": {
+          "description": "One or more C type declarations (e.g. \"struct Foo { int a; short b; };\").",
+          "type": "string"
+        },
+        "instanceId": {
+          "description": "idalib session id, alias, targetName, or packId (from ida_list_targets). Required when more than one session is ready.",
+          "type": "string"
+        },
+        "replace": {
+          "default": true,
+          "description": "Overwrite existing local types with the same name.",
+          "type": "boolean"
+        },
+        "target": {
+          "description": "Human-readable alias for instanceId (e.g. packId, binary stem, or session id).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "decl"
+      ],
+      "type": "object"
+    },
+    "name": "ida_define_type",
+    "title": "Define local C types"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Search executable code (default) or the entire binary for instructions containing an immediate integer operand (e.g. opcode, error code, string ID).",
+    "inputSchema": {
+      "properties": {
+        "codeOnly": {
+          "default": true,
+          "description": "Restrict search to executable code instructions (skip .rdata/.data bytes).",
+          "type": "boolean"
+        },
+        "instanceId": {
+          "description": "idalib session id, alias, targetName, or packId (from ida_list_targets). Required when more than one session is ready.",
+          "type": "string"
+        },
+        "limit": {
+          "default": 50,
+          "description": "Maximum hits (1–500).",
+          "type": "integer"
+        },
+        "start": {
+          "description": "Optional start address to resume search.",
+          "type": "string"
+        },
+        "target": {
+          "description": "Human-readable alias for instanceId (e.g. packId, binary stem, or session id).",
+          "type": "string"
+        },
+        "uniqueByFunc": {
+          "default": false,
+          "description": "Return at most one hit per containing function.",
+          "type": "boolean"
+        },
+        "value": {
+          "description": "Immediate value as integer or hex string (e.g. 1032 or \"0x408\")."
+        }
+      },
+      "required": [
+        "value"
+      ],
+      "type": "object"
+    },
+    "name": "ida_search_imm",
+    "title": "Search immediate operands"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Search segments for a hex byte pattern with wildcards (e.g. \"68 08 04 00 00 E8 ?? ?? ?? ??\").",
+    "inputSchema": {
+      "properties": {
+        "codeOnly": {
+          "default": false,
+          "description": "Restrict search to executable segments.",
+          "type": "boolean"
+        },
+        "instanceId": {
+          "description": "idalib session id, alias, targetName, or packId (from ida_list_targets). Required when more than one session is ready.",
+          "type": "string"
+        },
+        "limit": {
+          "default": 50,
+          "description": "Maximum hits (1–500).",
+          "type": "integer"
+        },
+        "pattern": {
+          "description": "Space-separated hex bytes with ?? wildcards.",
+          "type": "string"
+        },
+        "start": {
+          "description": "Optional start address.",
+          "type": "string"
+        },
+        "target": {
+          "description": "Human-readable alias for instanceId (e.g. packId, binary stem, or session id).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pattern"
+      ],
+      "type": "object"
+    },
+    "name": "ida_search_bytes",
+    "title": "Search byte patterns"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Search IDA's rendered listing with a bounded paged scanner.",
+    "inputSchema": {
+      "properties": {
+        "caseSensitive": {
+          "default": false,
+          "type": "boolean"
+        },
+        "codeOnly": {
+          "default": true,
+          "type": "boolean"
+        },
+        "include": {
+          "default": "all",
+          "enum": [
+            "all",
+            "disasm",
+            "name",
+            "comment"
+          ],
+          "type": "string"
+        },
+        "instanceId": {
+          "description": "idalib session id, alias, targetName, or packId (from ida_list_targets). Required when more than one session is ready.",
+          "type": "string"
+        },
+        "limit": {
+          "default": 30,
+          "type": "integer"
+        },
+        "pattern": {
+          "type": "string"
+        },
+        "regex": {
+          "default": false,
+          "type": "boolean"
+        },
+        "scanLimit": {
+          "default": 25000,
+          "type": "integer"
+        },
+        "start": {
+          "description": "Optional resume address.",
+          "type": "string"
+        },
+        "target": {
+          "description": "Human-readable alias for instanceId (e.g. packId, binary stem, or session id).",
+          "type": "string"
+        },
+        "timeLimitMs": {
+          "default": 10000,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "pattern"
+      ],
+      "type": "object"
+    },
+    "name": "ida_search_text",
+    "title": "Search disassembly text"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Rename a function, data address, or Hex-Rays lvar.",
+    "inputSchema": {
+      "properties": {
+        "address": {
+          "description": "Address or name. 0xhex, sub_X, or a symbol. Alias: query.",
+          "type": "string"
+        },
+        "instanceId": {
+          "description": "idalib session id, alias, targetName, or packId (from ida_list_targets). Required when more than one session is ready.",
+          "type": "string"
+        },
+        "kind": {
+          "default": "function",
+          "enum": [
+            "function",
+            "data",
+            "lvar"
+          ],
+          "type": "string"
+        },
+        "newName": {
+          "type": "string"
+        },
+        "oldName": {
+          "description": "Required when kind is lvar.",
+          "type": "string"
+        },
+        "query": {
+          "description": "Address or name. 0xhex, sub_X, or a symbol. Alias: query.",
+          "type": "string"
+        },
+        "target": {
+          "description": "Human-readable alias for instanceId (e.g. packId, binary stem, or session id).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "address",
+        "newName"
+      ],
+      "type": "object"
+    },
+    "name": "ida_rename",
+    "title": "Rename symbol or lvar"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Set a regular or repeatable comment at an address.",
+    "inputSchema": {
+      "properties": {
+        "address": {
+          "description": "Address or name. 0xhex, sub_X, or a symbol. Alias: query.",
+          "type": "string"
+        },
+        "instanceId": {
+          "description": "idalib session id, alias, targetName, or packId (from ida_list_targets). Required when more than one session is ready.",
+          "type": "string"
+        },
+        "query": {
+          "description": "Address or name. 0xhex, sub_X, or a symbol. Alias: query.",
+          "type": "string"
+        },
+        "repeatable": {
+          "default": false,
+          "type": "boolean"
+        },
+        "target": {
+          "description": "Human-readable alias for instanceId (e.g. packId, binary stem, or session id).",
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "address",
+        "text"
+      ],
+      "type": "object"
+    },
+    "name": "ida_set_comment",
+    "title": "Set address comment"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Attach a project analysis pack to a session.",
+    "inputSchema": {
+      "properties": {
+        "instanceId": {
+          "description": "idalib session id, alias, targetName, or packId (from ida_list_targets). Required when more than one session is ready.",
+          "type": "string"
+        },
+        "path": {
+          "description": "pack.json or the directory that contains it.",
+          "type": "string"
+        },
+        "target": {
+          "description": "Human-readable alias for instanceId (e.g. packId, binary stem, or session id).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "name": "ida_attach_pack",
+    "title": "Attach analysis pack"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Detach the analysis pack from a session.",
+    "inputSchema": {
+      "properties": {
+        "instanceId": {
+          "description": "idalib session id, alias, targetName, or packId (from ida_list_targets). Required when more than one session is ready.",
+          "type": "string"
+        },
+        "target": {
+          "description": "Human-readable alias for instanceId (e.g. packId, binary stem, or session id).",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "ida_detach_pack",
+    "title": "Detach analysis pack"
+  }
+]

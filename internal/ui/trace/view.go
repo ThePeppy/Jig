@@ -10,6 +10,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"jig/internal/desk"
+	"jig/internal/product"
 	internalTrace "jig/internal/trace"
 	"jig/internal/ui/chrome"
 	"jig/internal/ui/theme"
@@ -90,7 +91,11 @@ func list(c *ui.Context, d *desk.Desk, shown []internalTrace.Entry, sel string) 
 					ui.Text(c, "没有符合条件的记录").FontSize(12).TextColor(theme.Muted).Padding(12, 14)
 				}
 			})
-			ui.Text(c, fmt.Sprintf("只保留最近 %d 条，不写入磁盘", d.Traces.Max())).FontSize(12).TextColor(theme.Muted)
+			footer := fmt.Sprintf("只保留最近 %d 条，不写入磁盘", d.Traces.Max())
+			if dir := d.Traces.PersistDir(); dir != "" {
+				footer = fmt.Sprintf("内存保留最近 %d 条 · 已惰性归档至 %s", d.Traces.Max(), product.ShortPath(dir))
+			}
+			ui.Text(c, footer).FontSize(12).TextColor(theme.Muted)
 		})
 }
 
@@ -171,8 +176,29 @@ func detail(c *ui.Context, e internalTrace.Entry) {
 				}
 				ui.Text(c, e.Function).FontSize(20).FontWeight(600).Font(theme.FontMono).TextColor(theme.Text).
 					SingleLine().Padding(12, 0, 4, 0)
-				ui.Text(c, e.Target+" · "+e.FormatDuration()).FontSize(13).TextColor(theme.Muted).SingleLine()
+				sub := e.Target + " · " + e.FormatDuration()
+				if e.Source != "" {
+					sub = e.Target + " · " + e.Source + " · " + e.FormatDuration()
+				}
+				ui.Text(c, sub).FontSize(13).TextColor(theme.Muted).SingleLine()
 			})
+			if e.Source != "" || e.CallID != "" || len(e.Meta) > 0 {
+				var facts []chrome.Fact
+				if e.Source != "" {
+					facts = append(facts, chrome.Fact{Label: "来源", Value: e.Source, Mono: true})
+				}
+				if e.CallID != "" {
+					facts = append(facts, chrome.Fact{Label: "调用 ID", Value: e.CallID, Mono: true})
+				}
+				if tp := e.Meta["transcriptPath"]; tp != "" {
+					facts = append(facts, chrome.Fact{Label: "对话日志", Value: product.ShortPath(tp), Mono: true})
+				}
+				if len(facts) > 0 {
+					chrome.Card(c, "调用上下文", func() {
+						chrome.Facts(c, 72, 8, facts...)
+					})
+				}
+			}
 			args := e.Args
 			if args == "" {
 				args = "{}"

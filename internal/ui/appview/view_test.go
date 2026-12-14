@@ -566,6 +566,62 @@ func openDesk(t *testing.T) *desk.Desk {
 	return d
 }
 
+func TestReadOnlyToggleAndTraceContextRender(t *testing.T) {
+	d := openDesk(t)
+	path := writeFile(t, "df_game_r.i64")
+	if err := d.AddPath(path); err != nil {
+		t.Fatal(err)
+	}
+	tt := ui.NewTester(New(d), 1280, 800)
+	if !tt.HasText("设为只读") {
+		t.Fatalf("missing read-only toggle: %q", tt.Texts())
+	}
+	if err := tt.Click("设为只读"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !d.Catalog.Entries()[0].ReadOnly || !tt.HasText("只读") || !tt.HasText("取消只读") {
+		t.Fatalf("read-only state not reflected: %+v texts=%q", d.Catalog.Entries(), tt.Texts())
+	}
+
+	// Active read-only session hides Save button and displays 只读 mode.
+	d.Sessions.Register(&session.Session{
+		ID:           "s-ro",
+		TargetName:   "df_game_r.i64",
+		SourcePath:   path,
+		DatabasePath: path,
+		State:        session.StateReady,
+		ReadOnly:     true,
+		Recovery:     "restored",
+	})
+	tt.Frame()
+	if tt.HasText("保存") {
+		t.Fatalf("read-only session should not show Save button: %q", tt.Texts())
+	}
+	if !tt.HasText("已备份残留并还原") {
+		t.Fatalf("missing recovery fact: %q", tt.Texts())
+	}
+
+	// Trace context card renders source and call id.
+	d.Traces.Append(trace.Entry{
+		CallID:   "call-42",
+		Function: "ida_callgraph",
+		Target:   "df_game_r.i64",
+		Source:   "antigravity:2ff70267",
+		Status:   "ok",
+		Meta:     map[string]string{"transcriptPath": "/tmp/brain/2ff70267/.system_generated/logs/transcript_full.jsonl"},
+	})
+	if err := tt.Click("记录"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	for _, want := range []string{"调用上下文", "antigravity:2ff70267", "call-42"} {
+		if !tt.HasText(want) {
+			t.Fatalf("trace missing %q: %q", want, tt.Texts())
+		}
+	}
+}
+
 func writeFile(t *testing.T, name string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), name)

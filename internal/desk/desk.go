@@ -97,6 +97,8 @@ func Open(dir string) (*Desk, error) {
 		Now:      time.Now,
 		dir:      dir,
 	}
+	d.Sessions.LogDir = filepath.Join(dir, "logs")
+	d.Traces.SetPersistDir(filepath.Join(dir, "traces"))
 	b, err := os.ReadFile(d.file())
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -127,6 +129,26 @@ func Open(dir string) (*Desk, error) {
 func (d *Desk) StartServers() {
 	d.Sessions.OnChange = func() {
 		d.settleCloseTraces()
+		if d.NotifyUI != nil {
+			d.NotifyUI()
+		}
+	}
+	d.Sessions.OnCrash = func(s *session.Session, reason string) {
+		if d.mcpSrv != nil {
+			d.mcpSrv.NotifyDatabaseLost(s.ID, s.TargetName, reason)
+		}
+		target := s.TargetName
+		if target == "" {
+			target = s.ID
+		}
+		d.Traces.Append(trace.Entry{
+			Function: "session.crash",
+			Target:   target,
+			Source:   "worker",
+			Status:   "error",
+			Summary:  "Worker 意外退出: " + reason,
+			Result:   reason,
+		})
 		if d.NotifyUI != nil {
 			d.NotifyUI()
 		}
@@ -196,6 +218,14 @@ func (d *Desk) RemoveSelected() {
 	if e, ok := d.Catalog.Selected(); ok {
 		d.Catalog.Remove(e.ID)
 		delete(d.failures, e.ID)
+		_ = d.Save()
+		d.touch()
+	}
+}
+
+// SetEntryReadOnly toggles the read-only flag for a catalog entry and persists it.
+func (d *Desk) SetEntryReadOnly(id string, readOnly bool) {
+	if d.Catalog.SetReadOnly(id, readOnly) {
 		_ = d.Save()
 		d.touch()
 	}
@@ -366,7 +396,11 @@ func (d *Desk) markLaunching(id string) {
 func (d *Desk) launchWorker(e catalog.Entry, idaDir string) {
 	run := func() {
 		start := time.Now()
-		s, err := d.Sessions.Launch(context.Background(), e.Name, e.Source, e.Path, idaDir)
+		s, err := d.Sessions.LaunchWithOptions(context.Background(), e.Name, e.Source, e.Path, idaDir, session.LaunchOptions{
+			ReadOnly:  e.ReadOnly,
+			Protected: true,
+			LogDir:    filepath.Join(d.dir, "logs"),
+		})
 		dur := time.Since(start)
 		d.post(func() { d.finishLaunch(e, s, err, dur) })
 	}
@@ -397,6 +431,7 @@ func (d *Desk) finishLaunch(e catalog.Entry, s *session.Session, err error, dur 
 	d.Traces.Append(trace.Entry{
 		Function: "session.launch",
 		Target:   e.Name,
+		Source:   "ui",
 		Duration: dur,
 		Status:   "ok",
 		Summary:  fmt.Sprintf("Worker 已就绪 (PID: %d)", s.PID),
@@ -442,6 +477,7 @@ func (d *Desk) CloseSession(id string) error {
 	d.Traces.Append(trace.Entry{
 		Function: "session.close",
 		Target:   name,
+		Source:   "ui",
 		Duration: dur,
 		Status:   status,
 		Summary:  summary,

@@ -257,7 +257,12 @@ func detail(c *ui.Context, d *desk.Desk, r libRow) {
 		Transition(chrome.PageTransition).
 		Children(func() {
 			ui.Column(c).Children(func() {
-				chrome.Pill(c, st.tone, st.label)
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+					chrome.Pill(c, st.tone, st.label)
+					if rowReadOnly(r) {
+						chrome.Pill(c, chrome.ToneIdle, "只读")
+					}
+				})
 				ui.Text(c, r.entry.Name).FontSize(30).FontWeight(600).LetterSpacing(-0.6).TextColor(theme.Text).
 					SingleLine().Padding(12, 0, 4, 0)
 				chrome.Mono(c, product.ShortPath(r.path()), 12, theme.Muted)
@@ -267,13 +272,22 @@ func detail(c *ui.Context, d *desk.Desk, r libRow) {
 		})
 }
 
+func rowReadOnly(r libRow) bool {
+	if r.sess != nil {
+		return r.sess.IsReadOnly()
+	}
+	return r.entry.ReadOnly
+}
+
 func actions(c *ui.Context, d *desk.Desk, r libRow, st state) {
 	switch st.label {
 	case labelReady:
-		if d.Saving(r.sess.ID) {
-			chrome.BusyButton(c, "保存中", chrome.SizeLarge)
-		} else if chrome.Button(c, "保存", chrome.SizeLarge).Clicked() {
-			d.SaveSession(r.sess.ID)
+		if !r.sess.IsReadOnly() {
+			if d.Saving(r.sess.ID) {
+				chrome.BusyButton(c, "保存中", chrome.SizeLarge)
+			} else if chrome.Button(c, "保存", chrome.SizeLarge).Clicked() {
+				d.SaveSession(r.sess.ID)
+			}
 		}
 		if chrome.Button(c, "关闭会话", chrome.SizeLarge).Clicked() {
 			_ = d.CloseSession(r.sess.ID)
@@ -288,6 +302,15 @@ func actions(c *ui.Context, d *desk.Desk, r libRow, st state) {
 	case labelIdle:
 		if chrome.PrimaryButton(c, "启动分析").Clicked() {
 			_ = d.StartSession(r.entry)
+		}
+	}
+	if !r.orphan {
+		roLabel := "设为只读"
+		if r.entry.ReadOnly {
+			roLabel = "取消只读"
+		}
+		if chrome.Button(c, roLabel, chrome.SizeMedium).Clicked() {
+			d.SetEntryReadOnly(r.entry.ID, !r.entry.ReadOnly)
 		}
 	}
 	if !r.orphan && chrome.Button(c, "从数据库移除", chrome.SizeMedium).Clicked() {
@@ -340,13 +363,24 @@ func infoCard(c *ui.Context, s *session.Session) {
 	default:
 		auto = "未开始"
 	}
+	mode := "可写"
+	if s.IsReadOnly() {
+		mode = "只读"
+	}
+	facts := []chrome.Fact{
+		{Label: "格式", Value: orDash(metaString(m, "fileType"))},
+		{Label: "处理器", Value: orDash(proc)},
+		{Label: "基址", Value: orDash(metaString(m, "imageBase")), Mono: true},
+		{Label: "自动分析", Value: auto},
+		{Label: "模式", Value: mode},
+	}
+	if s.Recovery == "restored" {
+		facts = append(facts, chrome.Fact{Label: "崩溃恢复", Value: "已备份残留并还原"})
+	} else if s.Recovery == "repaired" {
+		facts = append(facts, chrome.Fact{Label: "崩溃恢复", Value: "已由 IDA 修复"})
+	}
 	chrome.Card(c, "数据库信息", func() {
-		chrome.Facts(c, 80, 10,
-			chrome.Fact{Label: "格式", Value: orDash(metaString(m, "fileType"))},
-			chrome.Fact{Label: "处理器", Value: orDash(proc)},
-			chrome.Fact{Label: "基址", Value: orDash(metaString(m, "imageBase")), Mono: true},
-			chrome.Fact{Label: "自动分析", Value: auto},
-		)
+		chrome.Facts(c, 80, 10, facts...)
 	})
 }
 

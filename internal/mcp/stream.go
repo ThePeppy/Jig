@@ -96,6 +96,34 @@ func (s *Server) ToolsChanged() {
 	if err != nil {
 		return
 	}
+	s.broadcast(payload)
+}
+
+// NotifyDatabaseLost pushes a warning logging notification to SSE clients
+// when an active worker crashes or disconnects unexpectedly.
+func (s *Server) NotifyDatabaseLost(instanceID, targetName, reason string) {
+	payload, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "notifications/message",
+		"params": map[string]any{
+			"level":  "warning",
+			"logger": "jig.database",
+			"data": map[string]any{
+				"event":      "database_lost",
+				"instanceId": instanceID,
+				"targetName": targetName,
+				"reason":     reason,
+				"message":    "IDA worker 意外退出，该会话已永久失效，请重新打开目标。",
+			},
+		},
+	})
+	if err != nil {
+		return
+	}
+	s.broadcast(payload)
+}
+
+func (s *Server) broadcast(payload []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for ch := range s.subs {

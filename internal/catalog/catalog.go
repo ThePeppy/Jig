@@ -12,11 +12,12 @@ import (
 // Entry is one file the user kept. Path is that file. idalib decides
 // whether to open an existing database or create one.
 type Entry struct {
-	ID     string    `json:"id"`
-	Source string    `json:"source"`
-	Path   string    `json:"path"`
-	Name   string    `json:"name"`
-	Added  time.Time `json:"added"`
+	ID       string    `json:"id"`
+	Source   string    `json:"source"`
+	Path     string    `json:"path"`
+	Name     string    `json:"name"`
+	Added    time.Time `json:"added"`
+	ReadOnly bool      `json:"readOnly,omitempty"`
 }
 
 // Missing reports that the open path is gone.
@@ -96,6 +97,20 @@ func (c *Catalog) Select(id string) {
 			return
 		}
 	}
+}
+
+// SetReadOnly toggles the read-only flag for id. It reports whether the value changed.
+func (c *Catalog) SetReadOnly(id string, readOnly bool) bool {
+	for i := range c.entries {
+		if c.entries[i].ID == id {
+			if c.entries[i].ReadOnly == readOnly {
+				return false
+			}
+			c.entries[i].ReadOnly = readOnly
+			return true
+		}
+	}
+	return false
 }
 
 // Add accepts path. The bool is false when the file was already kept.

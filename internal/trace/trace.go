@@ -1,10 +1,12 @@
 // Package trace keeps the in-memory record of MCP tool calls and worker
-// operations. It does not write to disk and does not format for a window
-// beyond the duration label.
+// operations, with optional lazy JSONL persistence when a persist directory is configured.
 package trace
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"time"
@@ -17,9 +19,11 @@ const DetailLimit = 64 << 10
 // Entry records one operation or tool execution.
 type Entry struct {
 	ID        string        `json:"id"`
+	CallID    string        `json:"callId,omitempty"`
 	Timestamp time.Time     `json:"timestamp"`
 	Function  string        `json:"function"`
 	Target    string        `json:"target"`
+	Source    string        `json:"source,omitempty"`
 	Duration  time.Duration `json:"duration"`
 	Status    string        `json:"status"` // "ok", "error", "running"
 	Summary   string        `json:"summary"`
@@ -27,6 +31,8 @@ type Entry struct {
 	Args string `json:"args,omitempty"`
 	// Result is what the call returned, or the error text.
 	Result string `json:"result,omitempty"`
+	// Meta holds optional correlation fields extracted from MCP _meta (e.g. artifactsDir, toolUseId).
+	Meta map[string]string `json:"meta,omitempty"`
 }
 
 // Failed reports an entry that ended in an error.
@@ -57,12 +63,14 @@ func Clip(s string) string {
 	return s[:cut] + "\n…"
 }
 
-// Store holds the in-memory ring of entries, newest first.
+// Store holds the in-memory ring of entries, newest first, and optionally
+// appends semantic JSONL records lazily to disk once the first entry arrives.
 type Store struct {
-	mu      sync.Mutex
-	entries []Entry
-	max     int
-	seq     uint64
+	mu         sync.Mutex
+	entries    []Entry
+	max        int
+	seq        uint64
+	persistDir string
 }
 
 // NewStore creates a store keeping at most maxEntries.
@@ -76,13 +84,27 @@ func NewStore(maxEntries int) *Store {
 	}
 }
 
+// SetPersistDir enables lazy JSONL persistence under dir. Nothing is created
+// on disk until Append is called.
+func (s *Store) SetPersistDir(dir string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.persistDir = dir
+}
+
+// PersistDir reports the configured JSONL persistence directory, if any.
+func (s *Store) PersistDir() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.persistDir
+}
+
 // Max is how many entries the store keeps.
 func (s *Store) Max() int { return s.max }
 
 // Append adds e to the front and gives it an ID when it has none.
 func (s *Store) Append(e Entry) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if e.Timestamp.IsZero() {
 		e.Timestamp = time.Now()
 	}
@@ -96,6 +118,61 @@ func (s *Store) Append(e Entry) {
 	if len(s.entries) > s.max {
 		s.entries = s.entries[:s.max]
 	}
+	persistDir := s.persistDir
+	s.mu.Unlock()
+
+	if persistDir != "" {
+		appendJSONL(persistDir, e)
+	}
+}
+
+type jsonlRecord struct {
+	Schema     int               `json:"schema"`
+	TS         string            `json:"ts"`
+	ID         string            `json:"id"`
+	CallID     string            `json:"call_id,omitempty"`
+	Function   string            `json:"function"`
+	Target     string            `json:"target"`
+	Source     string            `json:"source,omitempty"`
+	DurationMs float64           `json:"duration_ms"`
+	Status     string            `json:"status"`
+	Summary    string            `json:"summary"`
+	Args       string            `json:"args,omitempty"`
+	Result     string            `json:"result,omitempty"`
+	Meta       map[string]string `json:"meta,omitempty"`
+}
+
+func appendJSONL(dir string, e Entry) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return
+	}
+	rec := jsonlRecord{
+		Schema:     1,
+		TS:         e.Timestamp.UTC().Format(time.RFC3339Nano),
+		ID:         e.ID,
+		CallID:     e.CallID,
+		Function:   e.Function,
+		Target:     e.Target,
+		Source:     e.Source,
+		DurationMs: float64(e.Duration.Microseconds()) / 1000.0,
+		Status:     e.Status,
+		Summary:    e.Summary,
+		Args:       e.Args,
+		Result:     e.Result,
+		Meta:       e.Meta,
+	}
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return
+	}
+	raw = append(raw, '\n')
+	file := filepath.Join(dir, "trace-"+e.Timestamp.UTC().Format("2006-01-02")+".jsonl")
+	f, err := os.OpenFile(file, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return
+	}
+	_, _ = f.Write(raw)
+	_ = f.Close()
 }
 
 // ReplaceSummary rewrites matching summaries in place. Close uses it so a

@@ -48,6 +48,11 @@ type Session struct {
 	Metadata     map[string]any `json:"metadata,omitempty"`
 	PackID       string         `json:"packId,omitempty"`
 	PackPath     string         `json:"packPath,omitempty"`
+	ReadOnly     bool           `json:"readOnly,omitempty"`
+	Protected    bool           `json:"protected,omitempty"`
+	Recovery     string         `json:"recovery,omitempty"`
+	BackupDir    string         `json:"backupDir,omitempty"`
+	LogPath      string         `json:"logPath,omitempty"`
 
 	cmd     *exec.Cmd
 	cancel  context.CancelFunc
@@ -59,6 +64,17 @@ type Session struct {
 	pack    *pack.Pack
 }
 
+// LaunchOptions configures how a new idalib worker opens a target.
+type LaunchOptions struct {
+	ReadOnly   bool
+	Protected  bool
+	Processor  string
+	FileType   string
+	ImageBase  string
+	EntryPoint string
+	LogDir     string
+}
+
 // Elapsed returns how long the session has been active.
 func (s *Session) Elapsed() string {
 	d := time.Since(s.StartedAt).Round(time.Second)
@@ -67,8 +83,24 @@ func (s *Session) Elapsed() string {
 	return fmt.Sprintf("%02d:%02d", m, sec)
 }
 
+// IsReadOnly reports whether this session disallows mutating operations.
+func (s *Session) IsReadOnly() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ReadOnly
+}
+
+// IsProtected reports whether this session was opened by the UI and requires
+// force=true to be closed through MCP.
+func (s *Session) IsProtected() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.Protected
+}
+
 type pendingCall struct {
-	ch chan toolResultPayload
+	sessionID string
+	ch        chan toolResultPayload
 }
 
 type wireMessage struct {
@@ -94,7 +126,9 @@ type Manager struct {
 	ln       net.Listener
 	hubAddr  string
 	hubPort  int
+	LogDir   string
 	OnChange func()
+	OnCrash  func(s *Session, reason string)
 }
 
 // NewManager creates an empty session manager.
@@ -163,6 +197,7 @@ func (m *Manager) handleConn(conn net.Conn) {
 				s.mu.Unlock()
 			}
 			m.mu.Unlock()
+			m.failPendingForSession(boundID, "worker 连接已断开，当前会话已失效")
 			m.notify()
 		}
 	}()
@@ -247,7 +282,7 @@ func (m *Manager) CallTool(ctx context.Context, instanceID, toolName string, arg
 	}
 
 	reqID := fmt.Sprintf("req-%d", m.reqSeq.Add(1))
-	pc := &pendingCall{ch: make(chan toolResultPayload, 1)}
+	pc := &pendingCall{sessionID: targetID, ch: make(chan toolResultPayload, 1)}
 	m.pending[reqID] = pc
 	m.mu.Unlock()
 
@@ -279,6 +314,14 @@ func (m *Manager) CallTool(ctx context.Context, instanceID, toolName string, arg
 		m.mu.Lock()
 		delete(m.pending, reqID)
 		m.mu.Unlock()
+		// Best-effort cooperative cancellation so the worker can unwind via IDA's set_cancelled().
+		target.writeM.Lock()
+		_ = writeWireMessage(conn, map[string]any{
+			"type":       "cancel",
+			"id":         reqID,
+			"instanceId": targetID,
+		})
+		target.writeM.Unlock()
 		return nil, ctx.Err()
 	case res := <-pc.ch:
 		if !res.OK {
@@ -288,6 +331,24 @@ func (m *Manager) CallTool(ctx context.Context, instanceID, toolName string, arg
 			return nil, fmt.Errorf("tool %s failed", toolName)
 		}
 		return res.Result, nil
+	}
+}
+
+func (m *Manager) failPendingForSession(sessionID, errMsg string) {
+	m.mu.Lock()
+	var dropped []*pendingCall
+	for id, pc := range m.pending {
+		if pc.sessionID == sessionID {
+			dropped = append(dropped, pc)
+			delete(m.pending, id)
+		}
+	}
+	m.mu.Unlock()
+	for _, pc := range dropped {
+		select {
+		case pc.ch <- toolResultPayload{OK: false, Error: errMsg}:
+		default:
+		}
 	}
 }
 
@@ -526,9 +587,14 @@ func (m *Manager) Register(s *Session) {
 	m.order = append(m.order, s.ID)
 }
 
-// Launch starts one native idalib worker for openPath. The worker links the
-// installed libidalib and loads Hex-Rays itself. This process does not start Python.
+// Launch starts one native idalib worker for openPath with default options.
 func (m *Manager) Launch(ctx context.Context, targetName, sourcePath, openPath, idaDir string) (*Session, error) {
+	return m.LaunchWithOptions(ctx, targetName, sourcePath, openPath, idaDir, LaunchOptions{})
+}
+
+// LaunchWithOptions starts one native idalib worker for openPath. The worker links the
+// installed libidalib and loads Hex-Rays itself. This process does not start Python.
+func (m *Manager) LaunchWithOptions(ctx context.Context, targetName, sourcePath, openPath, idaDir string, opts LaunchOptions) (*Session, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -536,6 +602,11 @@ func (m *Manager) Launch(ctx context.Context, targetName, sourcePath, openPath, 
 		return nil, fmt.Errorf("target path is required")
 	}
 	if existing, ok := m.FindByPath(openPath); ok {
+		if opts.Protected {
+			existing.mu.Lock()
+			existing.Protected = true
+			existing.mu.Unlock()
+		}
 		return existing, nil
 	}
 	label := targetName
@@ -544,6 +615,9 @@ func (m *Manager) Launch(ctx context.Context, targetName, sourcePath, openPath, 
 	}
 	if label == "" || label == "." {
 		label = filepath.Base(openPath)
+	}
+	if err := validateLaunchOptions(opts); err != nil {
+		return nil, fmt.Errorf("无法打开 %s：%w", label, err)
 	}
 	if idalib.LibraryFile(idaDir) == "" {
 		return nil, fmt.Errorf("无法打开 %s：没有找到 libidalib", label)
@@ -554,6 +628,7 @@ func (m *Manager) Launch(ctx context.Context, targetName, sourcePath, openPath, 
 	}
 	m.mu.Lock()
 	hub := m.hubAddr
+	defaultLogDir := m.LogDir
 	m.mu.Unlock()
 	if hub == "" {
 		return nil, fmt.Errorf("无法打开 %s：worker hub 没有在监听", label)
@@ -562,15 +637,63 @@ func (m *Manager) Launch(ctx context.Context, targetName, sourcePath, openPath, 
 	if err != nil {
 		return nil, fmt.Errorf("无法打开 %s：%w", label, err)
 	}
+	recovery, backupDir, err := PrepareDatabaseForOpen(openPath)
+	if err != nil {
+		return nil, fmt.Errorf("无法打开 %s：%w", label, err)
+	}
 	install := idalib.ResolveInstallDir(idaDir)
 	id, err := m.newID()
 	if err != nil {
 		return nil, fmt.Errorf("无法打开 %s：%w", label, err)
 	}
-	cmd := exec.Command(bin, "--center-host", host, "--center-port", port, "--path", openPath, "--instance-id", id, "--ida-dir", install)
+
+	args := []string{
+		"--center-host", host,
+		"--center-port", port,
+		"--path", openPath,
+		"--instance-id", id,
+		"--ida-dir", install,
+	}
+	if opts.ReadOnly {
+		args = append(args, "--read-only")
+	}
+	if p := strings.TrimSpace(opts.Processor); p != "" {
+		args = append(args, "--processor", p)
+	}
+	if ft := strings.TrimSpace(opts.FileType); ft != "" {
+		args = append(args, "--file-type", ft)
+	}
+	if ib := strings.TrimSpace(opts.ImageBase); ib != "" {
+		args = append(args, "--image-base", ib)
+	}
+	if ep := strings.TrimSpace(opts.EntryPoint); ep != "" {
+		args = append(args, "--entry-point", ep)
+	}
+
+	cmd := exec.Command(bin, args...)
 	cmd.Env = append(os.Environ(), "IDADIR="+install)
 	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
+	var logFile *os.File
+	var logPath string
+	logDir := opts.LogDir
+	if logDir == "" {
+		logDir = defaultLogDir
+	}
+	if logDir != "" {
+		if mkErr := os.MkdirAll(logDir, 0o700); mkErr == nil {
+			lp := filepath.Join(logDir, "worker-"+id+".log")
+			if lf, fErr := os.OpenFile(lp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600); fErr == nil {
+				logFile = lf
+				logPath = lp
+			}
+		}
+	}
+	if logFile != nil {
+		cmd.Stderr = io.MultiWriter(&stderr, logFile)
+	} else {
+		cmd.Stderr = &stderr
+	}
+
 	s := &Session{
 		ID:           id,
 		TargetName:   label,
@@ -578,11 +701,19 @@ func (m *Manager) Launch(ctx context.Context, targetName, sourcePath, openPath, 
 		DatabasePath: openPath,
 		State:        StateLaunching,
 		StartedAt:    time.Now(),
+		ReadOnly:     opts.ReadOnly,
+		Protected:    opts.Protected,
+		Recovery:     recovery,
+		BackupDir:    backupDir,
+		LogPath:      logPath,
 		cmd:          cmd,
 		exited:       make(chan struct{}),
 	}
 	m.Register(s)
 	if err := cmd.Start(); err != nil {
+		if logFile != nil {
+			_ = logFile.Close()
+		}
 		m.failLaunch(s, err.Error())
 		return nil, fmt.Errorf("无法打开 %s：%w", label, err)
 	}
@@ -594,7 +725,13 @@ func (m *Manager) Launch(ctx context.Context, targetName, sourcePath, openPath, 
 	exited := s.exited
 	go func() {
 		waitErr := cmd.Wait()
+		if logFile != nil {
+			_ = logFile.Close()
+		}
+		var crashed bool
+		var reason string
 		s.mu.Lock()
+		prevState := s.State
 		switch s.State {
 		case StateLaunching, StateReady:
 			if s.closing {
@@ -604,6 +741,13 @@ func (m *Manager) Launch(ctx context.Context, targetName, sourcePath, openPath, 
 			s.State = StateError
 			if waitErr != nil {
 				s.Error = waitErr.Error()
+				reason = waitErr.Error()
+			} else {
+				reason = "worker 意外退出"
+				s.Error = reason
+			}
+			if prevState == StateReady {
+				crashed = true
 			}
 		case StateStopping:
 			if waitErr != nil && s.Error == "" {
@@ -612,6 +756,12 @@ func (m *Manager) Launch(ctx context.Context, targetName, sourcePath, openPath, 
 			s.State = StateClosed
 		}
 		s.mu.Unlock()
+		if crashed {
+			m.failPendingForSession(s.ID, "worker 意外退出，当前会话已失效: "+reason)
+			if m.OnCrash != nil {
+				m.OnCrash(s, reason)
+			}
+		}
 		close(exited)
 		m.notify()
 	}()
@@ -645,6 +795,24 @@ func (m *Manager) Launch(ctx context.Context, targetName, sourcePath, openPath, 
 		case <-ticker.C:
 		}
 	}
+}
+
+func validateLaunchOptions(opts LaunchOptions) error {
+	if ib := strings.TrimSpace(opts.ImageBase); ib != "" {
+		v, err := strconv.ParseUint(ib, 0, 64)
+		if err != nil {
+			return fmt.Errorf("imageBase 无效: %s", ib)
+		}
+		if v%16 != 0 {
+			return fmt.Errorf("imageBase 必须按 16 字节对齐: %s", ib)
+		}
+	}
+	if ep := strings.TrimSpace(opts.EntryPoint); ep != "" {
+		if _, err := strconv.ParseUint(ep, 0, 64); err != nil {
+			return fmt.Errorf("entryPoint 无效: %s", ep)
+		}
+	}
+	return nil
 }
 
 // newID is a short UUID: 8 lowercase hex characters. A taken id is drawn again.

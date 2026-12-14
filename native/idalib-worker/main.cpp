@@ -3,14 +3,19 @@
 
 #include <arpa/inet.h>
 #include <netdb.h>
-#include <poll.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <iostream>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -21,10 +26,11 @@ struct Options {
   std::string path;
   std::string instance_id;
   std::string ida_dir;
+  jig::OpenOptions open_opts;
 };
 
 void usage() {
-  std::cerr << "usage: jig-idalib --path FILE --instance-id ID [--center-host HOST] [--center-port PORT] [--ida-dir DIR]\n";
+  std::cerr << "usage: jig-idalib --path FILE --instance-id ID [--center-host HOST] [--center-port PORT] [--ida-dir DIR] [--read-only] [--processor PROC] [--file-type TYPE] [--image-base ADDR] [--entry-point ADDR]\n";
 }
 
 bool take(int &i, int argc, char **argv, std::string &out) {
@@ -48,6 +54,16 @@ bool parse_args(int argc, char **argv, Options &opt) {
       if (!take(i, argc, argv, opt.instance_id)) return false;
     } else if (arg == "--ida-dir") {
       if (!take(i, argc, argv, opt.ida_dir)) return false;
+    } else if (arg == "--read-only") {
+      opt.open_opts.read_only = true;
+    } else if (arg == "--processor") {
+      if (!take(i, argc, argv, opt.open_opts.processor)) return false;
+    } else if (arg == "--file-type") {
+      if (!take(i, argc, argv, opt.open_opts.file_type)) return false;
+    } else if (arg == "--image-base") {
+      if (!take(i, argc, argv, opt.open_opts.image_base)) return false;
+    } else if (arg == "--entry-point") {
+      if (!take(i, argc, argv, opt.open_opts.entry_point)) return false;
     } else if (arg == "--auto-analysis" || arg == "--alias" || arg == "--worker-id" || arg == "--ida-arg") {
       if (i + 1 >= argc) return false;
       ++i;
@@ -69,6 +85,10 @@ int connect_host(const std::string &host, int port) {
   for (addrinfo *it = res; it != nullptr; it = it->ai_next) {
     fd = socket(it->ai_family, it->ai_socktype, it->ai_protocol);
     if (fd < 0) continue;
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
     if (connect(fd, it->ai_addr, it->ai_addrlen) == 0) break;
     close(fd);
     fd = -1;
@@ -80,7 +100,11 @@ int connect_host(const std::string &host, int port) {
 bool write_all(int fd, const void *data, size_t n) {
   const char *p = static_cast<const char *>(data);
   while (n > 0) {
-    ssize_t w = send(fd, p, n, 0);
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+#endif
+    ssize_t w = send(fd, p, n, flags);
     if (w < 0) {
       if (errno == EINTR) continue;
       return false;
@@ -131,7 +155,7 @@ bool read_message(int fd, jig::Json &out, std::string &error) {
   return true;
 }
 
-void send_result(int fd, const std::string &instance_id, const std::string &id, bool ok, const jig::Json &result, const std::string &error) {
+void send_result(int fd, std::mutex &write_mu, const std::string &instance_id, const std::string &id, bool ok, const jig::Json &result, const std::string &error) {
   jig::Json msg = jig::Json::obj();
   msg["type"] = jig::Json::str("tool_result");
   msg["id"] = jig::Json::str(id);
@@ -141,12 +165,22 @@ void send_result(int fd, const std::string &instance_id, const std::string &id, 
   payload["result"] = ok ? result : jig::Json::nul();
   payload["error"] = error.empty() ? jig::Json::nul() : jig::Json::str(error);
   msg["payload"] = std::move(payload);
+  std::lock_guard<std::mutex> lk(write_mu);
   write_message(fd, msg);
 }
+
+struct QueuedCall {
+  std::string id;
+  std::string tool;
+  jig::Json args;
+};
 
 }  // namespace
 
 int main(int argc, char **argv) {
+  // Never let a broken hub socket kill the worker before close_database() packs the IDB.
+  signal(SIGPIPE, SIG_IGN);
+
   Options opt;
   if (!parse_args(argc, argv, opt)) {
     usage();
@@ -157,7 +191,7 @@ int main(int argc, char **argv) {
   }
 
   std::string open_error;
-  if (!jig::open_database(opt.path, open_error)) {
+  if (!jig::open_database(opt.path, opt.open_opts, open_error)) {
     std::cerr << "[jig-idalib] open_database failed: " << open_error << "\n";
     return 2;
   }
@@ -169,57 +203,121 @@ int main(int argc, char **argv) {
     return 3;
   }
 
-  jig::Json hello = jig::Json::obj();
-  hello["type"] = jig::Json::str("hello");
-  hello["instanceId"] = jig::Json::str(opt.instance_id);
-  hello["payload"] = jig::execute_tool("target.get_metadata", jig::Json::obj(), opt.instance_id, opt.path);
-  if (!write_message(fd, hello)) {
-    close(fd);
-    jig::close_database();
-    return 3;
+  std::mutex write_mu;
+  {
+    jig::Json hello = jig::Json::obj();
+    hello["type"] = jig::Json::str("hello");
+    hello["instanceId"] = jig::Json::str(opt.instance_id);
+    hello["payload"] = jig::execute_tool("target.get_metadata", jig::Json::obj(), opt.instance_id, opt.path);
+    std::lock_guard<std::mutex> lk(write_mu);
+    if (!write_message(fd, hello)) {
+      close(fd);
+      jig::close_database();
+      return 3;
+    }
   }
-  std::cerr << "[jig-idalib] connected " << opt.host << ":" << opt.port << " as " << opt.instance_id << "\n";
+  std::cerr << "[jig-idalib] connected " << opt.host << ":" << opt.port << " as " << opt.instance_id
+            << (opt.open_opts.read_only ? " (read-only)" : "") << "\n";
+
+  // Dedicated socket reader thread so "cancel" and "shutdown" frames arrive
+  // while the IDA main thread is busy inside decompile/search. All IDA calls
+  // remain strictly on the main thread except IDA's THREAD_SAFE set_cancelled().
+  std::mutex queue_mu;
+  std::condition_variable queue_cv;
+  std::deque<QueuedCall> queue;
+  bool stop_requested = false;
+  std::string active_req_id;
+
+  std::thread reader([&]() {
+    while (true) {
+      jig::Json msg;
+      std::string error;
+      if (!read_message(fd, msg, error)) {
+        std::lock_guard<std::mutex> lk(queue_mu);
+        stop_requested = true;
+        if (!active_req_id.empty()) jig::request_cancel();
+        queue_cv.notify_all();
+        break;
+      }
+      std::string type = msg.str_or("type");
+      if (type == "shutdown") {
+        std::lock_guard<std::mutex> lk(queue_mu);
+        stop_requested = true;
+        if (!active_req_id.empty()) jig::request_cancel();
+        queue_cv.notify_all();
+        break;
+      }
+      if (type == "cancel") {
+        std::string target_id = msg.str_or("id");
+        std::lock_guard<std::mutex> lk(queue_mu);
+        if (!active_req_id.empty() && (target_id.empty() || target_id == active_req_id)) {
+          jig::request_cancel();
+        } else if (!target_id.empty()) {
+          for (auto it = queue.begin(); it != queue.end();) {
+            if (it->id == target_id) it = queue.erase(it);
+            else ++it;
+          }
+        }
+        continue;
+      }
+      if (type != "tool_call") continue;
+      QueuedCall call;
+      call.id = msg.str_or("id");
+      call.args = jig::Json::obj();
+      if (const jig::Json *payload = msg.find("payload"); payload != nullptr) {
+        call.tool = payload->str_or("tool");
+        if (const jig::Json *raw = payload->find("arguments"); raw != nullptr) call.args = *raw;
+      }
+      {
+        std::lock_guard<std::mutex> lk(queue_mu);
+        queue.push_back(std::move(call));
+      }
+      queue_cv.notify_one();
+    }
+  });
 
   bool stop = false;
   while (!stop) {
-    pollfd pfd{};
-    pfd.fd = fd;
-    pfd.events = POLLIN;
-    int pr = poll(&pfd, 1, 50);
-    if (pr < 0) {
-      if (errno == EINTR) continue;
-      break;
+    QueuedCall call;
+    bool has_call = false;
+    {
+      std::unique_lock<std::mutex> lk(queue_mu);
+      queue_cv.wait_for(lk, std::chrono::milliseconds(50), [&]() {
+        return stop_requested || !queue.empty();
+      });
+      if (stop_requested) break;
+      if (!queue.empty()) {
+        call = std::move(queue.front());
+        queue.pop_front();
+        active_req_id = call.id;
+        has_call = true;
+      }
     }
-    if (pr == 0) {
+    if (!has_call) {
       jig::pump_auto_steps(8);
       continue;
     }
-    jig::Json msg;
-    std::string error;
-    if (!read_message(fd, msg, error)) break;
-    std::string type = msg.str_or("type");
-    if (type == "shutdown") break;
-    if (type != "tool_call") continue;
-    std::string id = msg.str_or("id");
-    const jig::Json *payload = msg.find("payload");
-    jig::Json args = jig::Json::obj();
-    std::string tool;
-    if (payload != nullptr) {
-      tool = payload->str_or("tool");
-      if (const jig::Json *raw = payload->find("arguments"); raw != nullptr) args = *raw;
-    }
+
+    jig::clear_cancel();
     try {
-      jig::Json result = jig::execute_tool(tool, args, opt.instance_id, opt.path);
+      jig::Json result = jig::execute_tool(call.tool, call.args, opt.instance_id, opt.path);
       if (const jig::Json *exit_flag = result.find("exit"); exit_flag != nullptr && exit_flag->type == jig::Json::BOOL && exit_flag->b) {
         stop = true;
       }
-      send_result(fd, opt.instance_id, id, true, result, "");
+      send_result(fd, write_mu, opt.instance_id, call.id, true, result, "");
     } catch (const std::exception &exc) {
-      send_result(fd, opt.instance_id, id, false, jig::Json::nul(), exc.what());
+      send_result(fd, write_mu, opt.instance_id, call.id, false, jig::Json::nul(), exc.what());
+    }
+    jig::clear_cancel();
+    {
+      std::lock_guard<std::mutex> lk(queue_mu);
+      active_req_id.clear();
     }
   }
 
+  shutdown(fd, SHUT_RDWR);
   close(fd);
+  if (reader.joinable()) reader.join();
   jig::close_database();
   return 0;
 }

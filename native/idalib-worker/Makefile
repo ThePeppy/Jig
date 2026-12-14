@@ -7,7 +7,7 @@ CXX ?= clang++
 # mygo build copies this binary into the app (mygo.json resources).
 
 jig-idalib: main.cpp tools.cpp json.hpp tools.hpp
-	$(CXX) -std=c++17 -O2 -D__EA64__ \
+	$(CXX) -std=c++17 -O2 -pthread -D__EA64__ \
 		-I$(SDK)/src/include \
 		-L"$(IDA)" -lida -lidalib \
 		-Wl,-rpath,"$(IDA)" \

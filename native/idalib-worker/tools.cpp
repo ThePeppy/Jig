@@ -4,6 +4,7 @@
 #include <auto.hpp>
 #include <err.h>
 #include <bytes.hpp>
+#include <entry.hpp>
 #include <funcs.hpp>
 #include <hexrays.hpp>
 #include <idp.hpp>
@@ -25,9 +26,12 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdarg>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <map>
+#include <queue>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -41,6 +45,25 @@ bool g_open = false;
 bool g_dirty = false;
 bool g_pump = false;
 bool g_hexrays = false;
+bool g_read_only = false;
+
+void require_writable(const char *op) {
+  if (g_read_only) {
+    throw std::runtime_error(std::string("该会话为只读模式，禁止写操作（") + op + "）");
+  }
+}
+
+void flush_after_mutation() {
+  g_dirty = true;
+  // Best-effort buffer flush so crash/kill does not lose recent renames/comments/types.
+  flush_buffers();
+}
+
+void check_cancelled() {
+  if (user_cancelled()) {
+    throw std::runtime_error("operation cancelled");
+  }
+}
 
 struct CachedString {
   ea_t ea = BADADDR;
@@ -182,12 +205,14 @@ ea_t parse_function_start(const Json &args) {
   if (!args.bool_or("create", false)) {
     throw std::runtime_error("not in a function: " + hex_ea(ea));
   }
+  require_writable("create_function");
   if (!is_code(get_flags(ea))) {
     if (create_insn(ea) <= 0) throw std::runtime_error("无法在 " + hex_ea(ea) + " 定义为代码");
   }
   if (!add_func(ea, BADADDR)) throw std::runtime_error("无法在 " + hex_ea(ea) + " 创建函数");
   func = get_func(ea);
   if (func == nullptr || func->start_ea == BADADDR) throw std::runtime_error("创建函数后仍无法解析: " + hex_ea(ea));
+  flush_after_mutation();
   return func->start_ea;
 }
 
@@ -674,6 +699,178 @@ Json xrefs(const Json &args) {
   return out;
 }
 
+Json xrefs_batch_tool(const Json &args) {
+  const Json *addrs = args.find("addresses");
+  if (addrs == nullptr || addrs->type != Json::ARR || addrs->a.empty()) {
+    throw std::runtime_error("addresses must be a non-empty array");
+  }
+  size_t limit = std::min<size_t>(addrs->a.size(), 16);
+  int max_per = clamp_arg(args, "maxPerAddr", "max", 50, 1, 200);
+  std::string kind = lower_copy(args.str_or("kind", "both"));
+  std::string direction = lower_copy(args.str_or("direction", "to"));
+  bool unique_by_func = args.bool_or("uniqueByFunc", true);
+  std::string filter_func = args.str_or("filterFunc");
+
+  Json results = Json::arr();
+  for (size_t i = 0; i < limit; ++i) {
+    check_cancelled();
+    Json sub = Json::obj();
+    sub["address"] = addrs->a[i];
+    sub["kind"] = Json::str(kind);
+    sub["direction"] = Json::str(direction);
+    sub["max"] = Json::integer(max_per);
+    sub["uniqueByFunc"] = Json::boolean(unique_by_func);
+    if (!filter_func.empty()) sub["filterFunc"] = Json::str(filter_func);
+    try {
+      Json item = xrefs(sub);
+      item["query"] = addrs->a[i];
+      item["ok"] = Json::boolean(true);
+      results.push(std::move(item));
+    } catch (const std::exception &exc) {
+      Json item = Json::obj();
+      item["query"] = addrs->a[i];
+      item["ok"] = Json::boolean(false);
+      item["error"] = Json::str(exc.what());
+      results.push(std::move(item));
+    }
+  }
+  Json out = Json::obj();
+  out["count"] = Json::integer(static_cast<long long>(results.a.size()));
+  out["truncated"] = Json::boolean(addrs->a.size() > 16);
+  out["results"] = std::move(results);
+  return out;
+}
+
+Json callgraph_tool(const Json &args) {
+  ea_t root = parse_function_start(args);
+  std::string direction = lower_copy(args.str_or("direction", "callers"));
+  if (direction != "callers" && direction != "callees" && direction != "both") {
+    throw std::runtime_error("direction must be callers, callees, or both");
+  }
+  int max_depth = clamp_arg(args, "depth", nullptr, 2, 1, 4);
+  int max_nodes = clamp_arg(args, "maxNodes", nullptr, 60, 1, 200);
+  int max_edges = clamp_arg(args, "maxEdges", nullptr, 120, 1, 400);
+  std::string filter_func = lower_copy(trim_copy(args.str_or("filterFunc")));
+
+  bool want_callers = direction == "callers" || direction == "both";
+  bool want_callees = direction == "callees" || direction == "both";
+
+  struct NodeInfo {
+    ea_t ea;
+    std::string name;
+    int depth;
+  };
+  struct EdgeKey {
+    ea_t from;
+    ea_t to;
+    bool operator<(const EdgeKey &o) const {
+      return from < o.from || (from == o.from && to < o.to);
+    }
+  };
+
+  std::vector<NodeInfo> nodes;
+  std::unordered_set<ea_t> visited;
+  std::set<EdgeKey> seen_edges;
+  Json edges = Json::arr();
+  bool truncated = false;
+
+  std::queue<std::pair<ea_t, int>> q;
+  visited.insert(root);
+  nodes.push_back({root, func_name(root), 0});
+  q.push({root, 0});
+
+  auto add_edge_and_node = [&](ea_t from_fn, ea_t to_fn, ea_t call_site, ea_t neighbor, int next_depth) {
+    if (static_cast<int>(edges.a.size()) >= max_edges) {
+      truncated = true;
+      return;
+    }
+    std::string neighbor_name = func_name(neighbor);
+    if (!filter_func.empty() && lower_copy(neighbor_name).find(filter_func) == std::string::npos) {
+      return;
+    }
+    EdgeKey ek{from_fn, to_fn};
+    if (!seen_edges.insert(ek).second) return;
+
+    bool is_new = visited.find(neighbor) == visited.end();
+    if (is_new && static_cast<int>(nodes.size()) >= max_nodes) {
+      truncated = true;
+      return;
+    }
+    if (is_new) {
+      visited.insert(neighbor);
+      nodes.push_back({neighbor, neighbor_name, next_depth});
+      if (next_depth < max_depth) {
+        q.push({neighbor, next_depth});
+      }
+    }
+    Json edge = Json::obj();
+    edge["from"] = Json::str(hex_ea(from_fn));
+    edge["fromName"] = Json::str(func_name(from_fn));
+    edge["to"] = Json::str(hex_ea(to_fn));
+    edge["toName"] = Json::str(func_name(to_fn));
+    edge["callSite"] = Json::str(hex_ea(call_site));
+    edges.push(std::move(edge));
+  };
+
+  while (!q.empty() && !truncated) {
+    check_cancelled();
+    auto [cur, depth] = q.front();
+    q.pop();
+    if (depth >= max_depth) continue;
+
+    if (want_callers) {
+      ea_t ref = get_first_cref_to(cur);
+      while (ref != BADADDR && !truncated) {
+        check_cancelled();
+        func_t *caller = get_func(ref);
+        if (caller != nullptr && caller->start_ea != cur) {
+          add_edge_and_node(caller->start_ea, cur, ref, caller->start_ea, depth + 1);
+        }
+        ref = get_next_cref_to(cur, ref);
+      }
+    }
+
+    if (want_callees) {
+      func_t *fn = get_func(cur);
+      if (fn != nullptr) {
+        func_item_iterator_t fii;
+        for (bool ok = fii.set(fn); ok && !truncated; ok = fii.next_code()) {
+          check_cancelled();
+          ea_t head = fii.current();
+          ea_t ref = get_first_fcref_from(head);
+          while (ref != BADADDR && !truncated) {
+            func_t *callee = get_func(ref);
+            if (callee != nullptr && callee->start_ea == ref && callee->start_ea != cur) {
+              add_edge_and_node(cur, callee->start_ea, head, callee->start_ea, depth + 1);
+            }
+            ref = get_next_fcref_from(head, ref);
+          }
+        }
+      }
+    }
+  }
+
+  Json node_arr = Json::arr();
+  for (const auto &n : nodes) {
+    Json row = Json::obj();
+    row["addr"] = Json::str(hex_ea(n.ea));
+    row["name"] = Json::str(n.name);
+    row["depth"] = Json::integer(n.depth);
+    node_arr.push(std::move(row));
+  }
+  Json out = Json::obj();
+  out["root"] = Json::str(hex_ea(root));
+  out["rootName"] = Json::str(func_name(root));
+  out["direction"] = Json::str(direction);
+  out["depth"] = Json::integer(max_depth);
+  out["nodeCount"] = Json::integer(static_cast<long long>(nodes.size()));
+  out["edgeCount"] = Json::integer(static_cast<long long>(edges.a.size()));
+  out["nodes"] = std::move(node_arr);
+  out["edges"] = std::move(edges);
+  out["truncated"] = Json::boolean(truncated);
+  return out;
+}
+
 cfuncptr_t decompile_ready(ea_t start) {
   if (!ensure_hexrays()) throw std::runtime_error("Hex-Rays plugin is not available for this processor");
   func_t *func = get_func(start);
@@ -999,6 +1196,7 @@ Json search_imm_tool(const Json &args) {
       size_t max_pos = seg.bytes.size() - needle_len;
       ea_t last_head = BADADDR;
       while (pos <= max_pos) {
+        if ((pos & 0xFFFFU) == 0) check_cancelled();
         const void *found = std::memchr(base + pos, needle[0], (max_pos - pos) + 1);
         if (found == nullptr) break;
         size_t idx = static_cast<size_t>(static_cast<const uint8_t *>(found) - base);
@@ -1030,7 +1228,7 @@ Json search_imm_tool(const Json &args) {
       }
     }
   } else {
-    int flags = SEARCH_DOWN | SEARCH_NOBRK | SEARCH_NOSHOW;
+    int flags = SEARCH_DOWN | SEARCH_NOSHOW;
     if (code_only) {
       for (int si = 0; si < get_segm_qty() && !truncated; ++si) {
         segment_t *seg = getnseg(si);
@@ -1039,6 +1237,7 @@ Json search_imm_tool(const Json &args) {
         ea_t cur = std::max(seg->start_ea, start_ea);
         if (!check_ea_direct(cur)) break;
         while (cur < seg->end_ea) {
+          check_cancelled();
           int opnum = -1;
           ea_t found = find_imm(cur, flags, value, &opnum);
           if (found == BADADDR || found >= seg->end_ea) break;
@@ -1051,6 +1250,7 @@ Json search_imm_tool(const Json &args) {
       if (check_ea_direct(start_ea)) {
         ea_t cur = start_ea;
         while (true) {
+          check_cancelled();
           int opnum = -1;
           ea_t found = find_imm(cur, flags, value, &opnum);
           if (found == BADADDR) break;
@@ -1089,13 +1289,15 @@ Json search_bytes_tool(const Json &args) {
   Json hits = Json::arr();
   bool truncated = false;
   ea_t next_ea = BADADDR;
-  int flags = BIN_SEARCH_FORWARD | BIN_SEARCH_NOBREAK | BIN_SEARCH_NOSHOW;
+  int flags = BIN_SEARCH_FORWARD | BIN_SEARCH_NOSHOW;
   for (int i = 0; i < get_segm_qty(); ++i) {
+    check_cancelled();
     segment_t *seg = getnseg(i);
     if (seg == nullptr || seg->end_ea <= start_ea) continue;
     if (code_only && (seg->perm & SEGPERM_EXEC) == 0) continue;
     ea_t cur = std::max(seg->start_ea, start_ea);
     while (cur < seg->end_ea) {
+      check_cancelled();
       ea_t found = bin_search(cur, seg->end_ea, bbv, flags);
       if (found == BADADDR) break;
       if (static_cast<int>(hits.a.size()) >= limit) {
@@ -1311,6 +1513,119 @@ Json get_type_tool(const Json &args) {
   return out;
 }
 
+static std::string g_decl_printer_buf;
+static int idaapi collect_decl_printer(const char *format, ...) {
+  char buf[2048];
+  va_list va;
+  va_start(va, format);
+  int n = std::vsnprintf(buf, sizeof(buf), format, va);
+  va_end(va);
+  if (n > 0) g_decl_printer_buf.append(buf);
+  return n;
+}
+
+Json set_type_tool(const Json &args) {
+  require_writable("set_type");
+  std::string decl = trim_copy(args.str_or("decl"));
+  if (decl.empty()) throw std::runtime_error("decl is required");
+  std::string kind = lower_copy(args.str_or("kind", "auto"));
+
+  Json out = Json::obj();
+  out["kind"] = Json::str(kind);
+  out["decl"] = Json::str(decl);
+
+  if (kind == "lvar") {
+    ea_t start = parse_function_start(args);
+    std::string lvar_name = trim_copy(args.str_or("lvarName"));
+    if (lvar_name.empty()) throw std::runtime_error("lvarName is required when kind is lvar");
+    if (!ensure_hexrays()) throw std::runtime_error("Hex-Rays plugin is not available for this processor");
+
+    tinfo_t tif;
+    bool parsed = parse_decl(&tif, nullptr, get_idati(), decl.c_str(), PT_TYP | PT_SIL | PT_SEMICOLON);
+    if (!parsed) {
+      parsed = parse_decl(&tif, nullptr, get_idati(), decl.c_str(), PT_VAR | PT_SIL | PT_SEMICOLON);
+    }
+    if (!parsed || tif.empty()) {
+      throw std::runtime_error("unable to parse C type declaration: " + decl);
+    }
+    lvar_saved_info_t info;
+    if (!locate_lvar(&info.ll, start, lvar_name.c_str())) {
+      throw std::runtime_error("lvar not found: " + lvar_name);
+    }
+    info.type = tif;
+    bool ok = modify_user_lvar_info(start, MLI_TYPE, info);
+    if (!ok) throw std::runtime_error("modify_user_lvar_info failed for " + lvar_name);
+    flush_after_mutation();
+    qstring printed;
+    tif.print(&printed);
+    out["addr"] = Json::str(hex_ea(start));
+    out["lvarName"] = Json::str(lvar_name);
+    out["applied"] = Json::str(printed.c_str());
+    out["ok"] = Json::boolean(true);
+    return out;
+  }
+
+  ea_t ea = parse_address(addr_arg(args));
+  bool is_func = (kind == "function") || (kind == "auto" && get_func(ea) != nullptr && get_func(ea)->start_ea == ea);
+  bool ok = false;
+  if (is_func) {
+    ok = apply_cdecl(get_idati(), ea, decl.c_str(), TINFO_DEFINITE);
+    if (!ok) {
+      tinfo_t tif;
+      if (parse_decl(&tif, nullptr, get_idati(), decl.c_str(), PT_SIL | PT_SEMICOLON) && !tif.empty()) {
+        ok = apply_tinfo(ea, tif, TINFO_DEFINITE);
+      }
+    }
+    out["kind"] = Json::str("function");
+  } else {
+    tinfo_t tif;
+    bool parsed = parse_decl(&tif, nullptr, get_idati(), decl.c_str(), PT_TYP | PT_SIL | PT_SEMICOLON);
+    if (!parsed) {
+      parsed = parse_decl(&tif, nullptr, get_idati(), decl.c_str(), PT_VAR | PT_SIL | PT_SEMICOLON);
+    }
+    if (!parsed || tif.empty()) {
+      throw std::runtime_error("unable to parse C type declaration: " + decl);
+    }
+    ok = apply_tinfo(ea, tif, TINFO_DEFINITE);
+    out["kind"] = Json::str("data");
+  }
+  if (!ok) {
+    throw std::runtime_error("failed to apply type at " + hex_ea(ea) + ": " + decl);
+  }
+  flush_after_mutation();
+  qstring printed;
+  print_type(&printed, ea, PRTYPE_1LINE);
+  out["addr"] = Json::str(hex_ea(ea));
+  out["applied"] = printed.empty() ? Json::str(decl) : Json::str(printed.c_str());
+  out["ok"] = Json::boolean(true);
+  return out;
+}
+
+Json define_type_tool(const Json &args) {
+  require_writable("define_type");
+  std::string decl = trim_copy(args.str_or("decl"));
+  if (decl.empty()) throw std::runtime_error("decl is required");
+  if (decl.back() != ';') decl.push_back(';');
+
+  g_decl_printer_buf.clear();
+  int flags = HTI_DCL | HTI_NWR;
+  int errors = parse_decls(get_idati(), decl.c_str(), collect_decl_printer, flags);
+  std::string messages = trim_copy(g_decl_printer_buf);
+  g_decl_printer_buf.clear();
+
+  if (errors != 0) {
+    std::string msg = "parse_decls failed (" + std::to_string(errors) + " error(s))";
+    if (!messages.empty()) msg += ": " + messages;
+    throw std::runtime_error(msg);
+  }
+  flush_after_mutation();
+  Json out = Json::obj();
+  out["ok"] = Json::boolean(true);
+  out["errors"] = Json::integer(0);
+  if (!messages.empty()) out["messages"] = Json::str(messages);
+  return out;
+}
+
 struct ImportAcc {
   std::string filter;
   std::string module;
@@ -1378,6 +1693,7 @@ Json get_bytes_tool(const Json &args) {
 }
 
 Json rename_tool(const Json &args) {
+  require_writable("rename");
   std::string kind = lower_copy(args.str_or("kind", "function"));
   std::string name = args.str_or("newName");
   while (!name.empty() && std::isspace(static_cast<unsigned char>(name.front()))) name.erase(name.begin());
@@ -1392,7 +1708,7 @@ Json rename_tool(const Json &args) {
     if (old_name.empty()) throw std::runtime_error("oldName is required for kind=lvar");
     if (!ensure_hexrays()) throw std::runtime_error("Hex-Rays plugin is not available for this processor");
     bool ok = rename_lvar(start, old_name.c_str(), name.c_str());
-    if (ok) g_dirty = true;
+    if (ok) flush_after_mutation();
     out["addr"] = Json::str(hex_ea(start));
     out["oldName"] = Json::str(old_name);
     out["ok"] = Json::boolean(ok);
@@ -1400,18 +1716,19 @@ Json rename_tool(const Json &args) {
   }
   ea_t ea = parse_address(addr_arg(args));
   bool ok = set_name(ea, name.c_str(), SN_CHECK);
-  if (ok) g_dirty = true;
+  if (ok) flush_after_mutation();
   out["addr"] = Json::str(hex_ea(ea));
   out["ok"] = Json::boolean(ok);
   return out;
 }
 
 Json set_comment_tool(const Json &args) {
+  require_writable("set_comment");
   ea_t ea = parse_address(addr_arg(args));
   std::string text = args.str_or("text");
   bool repeatable = args.bool_or("repeatable", false);
   bool ok = set_cmt(ea, text.c_str(), repeatable);
-  if (ok) g_dirty = true;
+  if (ok) flush_after_mutation();
   Json out = Json::obj();
   out["addr"] = Json::str(hex_ea(ea));
   out["repeatable"] = Json::boolean(repeatable);
@@ -1531,6 +1848,7 @@ Json search_text(const Json &args) {
     Range seg = segments[segment_index];
     ea_t head = std::max(seg.start, cursor);
     while (head < seg.end && static_cast<int>(hits.a.size()) < limit) {
+      if ((scanned & 255) == 0) check_cancelled();
       if (scanned >= scan_limit) {
         next_cursor = head;
         stop_reason = "scanLimit";
@@ -1662,6 +1980,7 @@ Json metadata(const std::string &instance_id, const std::string &input_path) {
   out["backend"] = Json::str("idalib");
   out["sessionState"] = Json::str("ready");
   out["databaseDirty"] = Json::boolean(g_dirty);
+  out["readOnly"] = Json::boolean(g_read_only);
   out["workerId"] = Json::nul();
   out["autoAnalysisEnabled"] = Json::boolean(g_pump);
   out["autoAnalysisComplete"] = Json::boolean(complete);
@@ -1676,14 +1995,15 @@ Json metadata(const std::string &instance_id, const std::string &input_path) {
   out["imageBase"] = Json::str(hex_ea(get_imagebase()));
   Json caps = Json::obj();
   caps["decompiler"] = Json::boolean(ensure_hexrays());
-  caps["write"] = Json::boolean(true);
-  caps["save"] = Json::boolean(true);
+  caps["write"] = Json::boolean(!g_read_only);
+  caps["save"] = Json::boolean(!g_read_only);
   out["capabilities"] = std::move(caps);
   return out;
 }
 
 Json save_tool() {
   if (!g_open) throw std::runtime_error("no database is open");
+  require_writable("save");
   const char *path = get_path(PATH_TYPE_IDB);
   if (!save_database(path, 0)) throw std::runtime_error("save_database failed");
   g_dirty = false;
@@ -1714,7 +2034,7 @@ Json set_pump(bool enabled, const std::string &instance_id, const std::string &i
 
 }  // namespace
 
-bool open_database(const std::string &path, std::string &error) {
+bool open_database(const std::string &path, const OpenOptions &opts, std::string &error) {
   char arg0[] = "jig-idalib";
   char *argv[] = {arg0, nullptr};
   if (init_library(1, argv) != 0) {
@@ -1725,13 +2045,42 @@ bool open_database(const std::string &path, std::string &error) {
   msg_clear();
   msg_sink sink;
   hook_event_listener(HT_UI, &sink, nullptr, HKCB_GLOBAL);
-  std::string rejected = loaders_or_error(path);
-  if (!rejected.empty()) {
-    unhook_event_listener(HT_UI, &sink);
-    error = rejected;
-    return false;
+
+  bool is_db = false;
+  {
+    std::string ext = std::filesystem::path(path).extension().string();
+    if (!ext.empty() && ext[0] == '.') ext.erase(0, 1);
+    is_db = !ext.empty() && is_database_ext(ext.c_str());
   }
-  int code = ::open_database(path.c_str(), false, "-A");
+  if (!is_db && opts.processor.empty() && opts.file_type.empty()) {
+    std::string rejected = loaders_or_error(path);
+    if (!rejected.empty()) {
+      unhook_event_listener(HT_UI, &sink);
+      error = rejected;
+      return false;
+    }
+  }
+
+  std::string switches = "-A";
+  if (!is_db) {
+    if (!opts.processor.empty()) {
+      switches += " -p" + opts.processor;
+    }
+    if (!opts.file_type.empty()) {
+      switches += " -T" + opts.file_type;
+    }
+    if (!opts.image_base.empty()) {
+      char *end = nullptr;
+      unsigned long long base = std::strtoull(opts.image_base.c_str(), &end, 0);
+      if (end != opts.image_base.c_str() && *end == 0 && (base % 16ULL) == 0) {
+        std::ostringstream bs;
+        bs << " -b" << std::hex << (base >> 4);
+        switches += bs.str();
+      }
+    }
+  }
+
+  int code = ::open_database(path.c_str(), false, switches.c_str());
   std::string why = trim_copy(sink.text);
   if (why.empty()) why = output_lines();
   unhook_event_listener(HT_UI, &sink);
@@ -1741,8 +2090,16 @@ bool open_database(const std::string &path, std::string &error) {
     error = why;
     return false;
   }
+  if (!is_db && !opts.entry_point.empty() && !opts.read_only) {
+    char *end = nullptr;
+    unsigned long long ep = std::strtoull(opts.entry_point.c_str(), &end, 0);
+    if (end != opts.entry_point.c_str() && *end == 0) {
+      add_entry(static_cast<uval_t>(ep), static_cast<ea_t>(ep), "start", true);
+    }
+  }
   g_open = true;
   g_dirty = false;
+  g_read_only = opts.read_only;
   reset_caches();
   ensure_hexrays();
   return true;
@@ -1755,17 +2112,34 @@ void close_database() {
     term_hexrays_plugin();
     g_hexrays = false;
   }
-  // Open leaves .id0/.id1/.id2/.nam/.til beside the .i64. Pack them back
-  // and delete the spread files. IDA's default PACK_DATABASE is store.
-  if (inf_get_pack_mode() == IDB_UNPACKED) inf_set_pack_mode(IDB_PACKED);
-  set_database_flag(DBFL_KILL, true);
   const char *path = get_path(PATH_TYPE_IDB);
-  if (!save_database(path != nullptr && path[0] ? path : nullptr, DBFL_KILL)) {
-    std::cerr << "[jig-idalib] save_database failed; unpacked components may remain\n";
+  if (g_read_only) {
+    // Discard changes without touching the packed .i64; only delete temporary unpacked
+    // components if a packed .i64/.idb exists on disk.
+    bool has_packed = path != nullptr && path[0] != 0 && std::filesystem::exists(path);
+    set_database_flag(DBFL_KILL, has_packed);
+    ::close_database(false);
+  } else {
+    // Open leaves .id0/.id1/.id2/.nam/.til beside the .i64. Pack them back
+    // and delete the spread files. IDA's default PACK_DATABASE is store.
+    if (inf_get_pack_mode() == IDB_UNPACKED) inf_set_pack_mode(IDB_PACKED);
+    set_database_flag(DBFL_KILL, true);
+    if (!save_database(path != nullptr && path[0] ? path : nullptr, DBFL_KILL)) {
+      std::cerr << "[jig-idalib] save_database failed; unpacked components may remain\n";
+    }
+    ::close_database(false);
   }
-  ::close_database(false);
   g_open = false;
   g_pump = false;
+  g_read_only = false;
+}
+
+void request_cancel() {
+  set_cancelled();
+}
+
+void clear_cancel() {
+  clr_cancelled();
 }
 
 int pump_auto_steps(int max_steps) {
@@ -1818,6 +2192,8 @@ Json execute_tool(const std::string &name, const Json &args, const std::string &
   if (name == "analysis.decompile_batch") return decompile_batch(args);
   if (name == "analysis.disassemble") return disassemble(args);
   if (name == "analysis.xrefs") return xrefs(args);
+  if (name == "analysis.xrefs_batch") return xrefs_batch_tool(args);
+  if (name == "analysis.callgraph") return callgraph_tool(args);
   if (name == "analysis.calls") return collect_calls(args);
   if (name == "analysis.callees") return collect_callees(args);
   if (name == "analysis.lvars") return list_lvars(args);
@@ -1827,6 +2203,8 @@ Json execute_tool(const std::string &name, const Json &args, const std::string &
   if (name == "analysis.read_string") return read_string_tool(args);
   if (name == "analysis.read_table") return read_table_tool(args);
   if (name == "analysis.get_type") return get_type_tool(args);
+  if (name == "analysis.set_type") return set_type_tool(args);
+  if (name == "analysis.define_type") return define_type_tool(args);
   if (name == "analysis.search_imm") return search_imm_tool(args);
   if (name == "analysis.search_bytes") return search_bytes_tool(args);
   if (name == "analysis.rename") return rename_tool(args);

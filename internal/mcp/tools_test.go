@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -94,5 +95,52 @@ func TestToolDefinitionsIncludeAttachedPack(t *testing.T) {
 	}
 	if pack.Reserved("ida_lvars") != true {
 		t.Fatal("ida_lvars should be reserved")
+	}
+	for _, name := range []string{"ida_set_type", "ida_define_type", "ida_callgraph", "ida_xrefs_batch"} {
+		if !pack.Reserved(name) {
+			t.Fatalf("%s should be reserved", name)
+		}
+	}
+}
+
+func TestToolMetadataGoldenSnapshot(t *testing.T) {
+	defs := toolDefinitionsFor(nil)
+	for _, d := range defs {
+		name, _ := d["name"].(string)
+		if title, _ := d["title"].(string); title == "" {
+			t.Fatalf("%s missing title", name)
+		}
+		ann, ok := d["annotations"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s missing annotations", name)
+		}
+		for _, k := range []string{"readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"} {
+			if _, exists := ann[k]; !exists {
+				t.Fatalf("%s annotations missing %s", name, k)
+			}
+		}
+	}
+
+	got, err := json.MarshalIndent(defs, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = append(got, '\n')
+
+	goldenPath := filepath.Join("testdata", "tools_metadata.golden.json")
+	if os.Getenv("JIG_UPDATE_SNAPSHOTS") == "1" {
+		if err := os.MkdirAll(filepath.Dir(goldenPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(goldenPath, got, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, err := os.ReadFile(goldenPath)
+	if err != nil {
+		t.Fatalf("read golden %s (run with JIG_UPDATE_SNAPSHOTS=1 to update): %v", goldenPath, err)
+	}
+	if string(got) != string(want) {
+		t.Fatalf("tools/list metadata drifted from %s (run with JIG_UPDATE_SNAPSHOTS=1 if intentional)", goldenPath)
 	}
 }

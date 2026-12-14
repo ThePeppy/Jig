@@ -256,4 +256,102 @@ int main(int argc, char **argv) { return check_vals(argc); }
 			t.Fatalf("expected hit for 0x%x, got %+v", wantImm, fm)
 		}
 	}
+
+	// 11. ida_callgraph (callers from add_magic should include _main).
+	rawCG, _, err := srv.dispatchTool(ctx, "ida_callgraph", map[string]any{
+		"target":    "sample",
+		"address":   funcAddr,
+		"direction": "callers",
+		"depth":     2,
+	})
+	if err != nil {
+		t.Fatalf("ida_callgraph: %v", err)
+	}
+	cgObj := rawCG.(map[string]any)
+	if int(cgObj["edgeCount"].(float64)) < 1 {
+		t.Fatalf("expected caller edge in callgraph, got %+v", cgObj)
+	}
+
+	// 12. ida_xrefs_batch.
+	rawXB, _, err := srv.dispatchTool(ctx, "ida_xrefs_batch", map[string]any{
+		"target":    "sample",
+		"addresses": []any{strAddr, funcAddr},
+		"direction": "to",
+	})
+	if err != nil {
+		t.Fatalf("ida_xrefs_batch: %v", err)
+	}
+	xbObj := rawXB.(map[string]any)
+	if int(xbObj["count"].(float64)) != 2 {
+		t.Fatalf("expected 2 batch xref entries, got %+v", xbObj)
+	}
+
+	// 13. ida_define_type + ida_get_type + ida_set_type.
+	if _, _, err := srv.dispatchTool(ctx, "ida_define_type", map[string]any{
+		"target": "sample",
+		"decl":   "struct JigSmokeCtx { int magic; int flags; };",
+	}); err != nil {
+		t.Fatalf("ida_define_type: %v", err)
+	}
+	rawDef, _, err := srv.dispatchTool(ctx, "ida_get_type", map[string]any{
+		"target": "sample",
+		"name":   "JigSmokeCtx",
+	})
+	if err != nil {
+		t.Fatalf("ida_get_type(JigSmokeCtx): %v", err)
+	}
+	if rawDef.(map[string]any)["kind"] != "struct" {
+		t.Fatalf("unexpected defined type: %+v", rawDef)
+	}
+	if _, _, err := srv.dispatchTool(ctx, "ida_set_type", map[string]any{
+		"target":  "sample",
+		"address": funcAddr,
+		"kind":    "function",
+		"decl":    "int add_magic(int magic_in);",
+	}); err != nil {
+		t.Fatalf("ida_set_type: %v", err)
+	}
+
+	// 14. Read-only worker enforces read-only both in MCP and inside C++ worker.
+	roBin := filepath.Join(dir, "sample_ro")
+	if out, err := exec.Command("clang", "-O1", "-o", roBin, src).CombinedOutput(); err != nil {
+		t.Fatalf("clang ro failed: %v\n%s", err, string(out))
+	}
+	sessRO, err := m.LaunchWithOptions(ctx, "sample_ro", roBin, roBin, idaDir, session.LaunchOptions{
+		ReadOnly: true,
+		LogDir:   filepath.Join(dir, "logs"),
+	})
+	if err != nil {
+		t.Fatalf("launch read-only worker: %v", err)
+	}
+	defer func() {
+		_ = m.Close(sessRO.ID)
+		time.Sleep(250 * time.Millisecond)
+	}()
+	rawROMeta, _, err := srv.dispatchTool(ctx, "ida_get_metadata", map[string]any{"target": "sample_ro"})
+	if err != nil {
+		t.Fatalf("ro metadata: %v", err)
+	}
+	if !asBool(rawROMeta.(map[string]any)["readOnly"]) {
+		t.Fatalf("expected worker metadata readOnly=true, got %+v", rawROMeta)
+	}
+	if _, _, err := srv.dispatchTool(ctx, "ida_rename", map[string]any{
+		"target":  "sample_ro",
+		"address": "_main",
+		"newName": "blocked_name",
+	}); err == nil || !strings.Contains(err.Error(), "只读") {
+		t.Fatalf("expected MCP readOnly error, got %v", err)
+	}
+	if _, err := m.CallTool(ctx, sessRO.ID, "analysis.rename", map[string]any{
+		"address": "_main",
+		"newName": "blocked_name",
+	}); err == nil || !strings.Contains(err.Error(), "只读") {
+		t.Fatalf("expected worker-side readOnly error, got %v", err)
+	}
+	if sessRO.LogPath == "" {
+		t.Fatal("expected worker logPath to be recorded")
+	}
+	if _, err := os.Stat(sessRO.LogPath); err != nil {
+		t.Fatalf("worker log file missing: %v", err)
+	}
 }
